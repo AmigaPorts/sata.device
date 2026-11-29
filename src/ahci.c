@@ -378,7 +378,7 @@ BOOL openAhci(struct AhciController* controller, struct ExecBase* exec_base,
     controller->interrupt.is_Node.ln_Type = NT_INTERRUPT;
     controller->interrupt.is_Node.ln_Name = "sata.device";
     controller->interrupt.is_Data = controller;
-    controller->interrupt.is_Code = (void (*)())interruptServer;
+    controller->interrupt.is_Code = (APTR)interruptServer;
     controller->error = "PCI interrupt registration";
 
     if (AddIntVectorServer(board, 0, &controller->interrupt) != PCIE_OK) {
