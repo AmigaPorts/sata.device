@@ -159,6 +159,56 @@ BOOL closeAhciPort(struct AhciPort* port)
     return TRUE;
 }
 
+static void releaseInterrupts(struct AhciController* controller)
+{
+    struct Library* PCIEBase = controller->pci_base;
+
+    if (controller->server) {
+        RemIntVectorServer(controller->board, 0, &controller->interrupt);
+    }
+
+    if (controller->vectors) {
+        FreeIntVectors(controller->board);
+    }
+
+    controller->server = controller->vectors = FALSE;
+}
+
+// A warm CPU reset leaves PCI hardware running. Do not use the worker's
+// timer request, signals or DMA allocator from the rebooting task.
+void resetAhci(struct AhciController* controller)
+{
+    if (!controller->configured) {
+        return;
+    }
+
+    struct Library* PCIEBase = controller->pci_base;
+    UBYTE* registers = controller->registers;
+    writeRegister(controller, registers, HBA_GHC, readRegister(controller, registers, HBA_GHC) & ~2UL);
+
+    for (unsigned i = 0; i < 32; ++i) {
+        if (!(controller->implemented & (1UL << i))) {
+            continue;
+        }
+
+        UBYTE* port = controller->ports[i].registers;
+        writeRegister(controller, port, PORT_IE, 0);
+        writeRegister(controller, port, PORT_CMD, readRegister(controller, port, PORT_CMD) & ~1UL);
+
+        // Only disable FIS reception once command processing has stopped.
+        // PCI bus mastering is disabled even if a port fails to stop.
+        ULONG command = readRegister(controller, port, PORT_CMD);
+
+        if (!(command & 0x8000)) {
+            writeRegister(controller, port, PORT_CMD, command & ~0x10UL);
+        }
+    }
+
+    UWORD command = pci_read_config_word(4, controller->board);
+    pci_write_config_word(4, command & ~4U, controller->board);
+    releaseInterrupts(controller);
+}
+
 BOOL closeAhci(struct AhciController* controller)
 {
     struct ExecBase* SysBase = controller->exec_base;
@@ -185,15 +235,7 @@ BOOL closeAhci(struct AhciController* controller)
         controller->configured = FALSE;
     }
 
-    if (controller->server) {
-        RemIntVectorServer(controller->board, 0, &controller->interrupt);
-    }
-
-    if (controller->vectors) {
-        FreeIntVectors(controller->board);
-    }
-
-    controller->server = controller->vectors = FALSE;
+    releaseInterrupts(controller);
 
     if (controller->registers) {
         pci_write_config_word(4, controller->saved_command, controller->board);

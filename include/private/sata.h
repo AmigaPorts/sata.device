@@ -40,7 +40,10 @@ struct SataBase {
     struct ConfigDev* config;
     struct List controllers, units;
     ULONG unit_count;
+    APTR previous_cold_reboot;
 };
+
+void resetAhci(struct AhciController* controller);
 
 extern const char deviceName[];
 extern const char deviceId[];

@@ -13,6 +13,23 @@
 
 extern const struct Resident RomTag;
 
+static void coldReboot(struct ExecBase* SysBase asm("a6"))
+{
+    Forbid();
+    struct SataBase* base = (void*)FindName(&SysBase->DeviceList, (STRPTR)deviceName);
+
+    for (struct Node* node = base->controllers.lh_Head; node->ln_Succ; node = node->ln_Succ) {
+        struct SataController* controller = (void*)node;
+
+        resetAhci(&controller->ahci);
+    }
+
+    // Keep the workers stopped until the next reset handler takes over.
+    void (*previous)(struct ExecBase* asm("a6")) = base->previous_cold_reboot;
+    previous(SysBase);
+    Permit();
+}
+
 APTR deviceInit(ULONG seglist asm("a0"), struct ExecBase* SysBase asm("a6"))
 {
     (void)seglist;
@@ -111,6 +128,13 @@ APTR deviceInit(ULONG seglist asm("a0"), struct ExecBase* SysBase asm("a6"))
     }
 
     FreeSignal(signal);
+
+    if (base->controllers.lh_Head->ln_Succ) {
+        Forbid();
+        base->previous_cold_reboot = SetFunction(&SysBase->LibNode, -726, (APTR)coldReboot);
+        Permit();
+    }
+
     sataLog("[sata] Units: ");
     sataHex(base->unit_count);
     sataLog("\n");
