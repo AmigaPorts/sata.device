@@ -1,10 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 // SCSI-direct for ATA disks. Commands use the same serialized worker and
 // transfer path as trackdisk requests; this is not an ATAPI packet transport.
-#include "sata.h"
-
-#include <exec/errors.h>
-#include <devices/trackdisk.h>
+#include "disk_io.h"
 #include <devices/scsidisk.h>
 
 static ULONG readBig(const UBYTE* bytes, unsigned count)
@@ -33,7 +30,7 @@ static BOOL validBuffer(const void* data, ULONG length)
 
 static void checkCondition(struct IOStdReq* request, UBYTE key, UBYTE asc)
 {
-    struct SataUnit* unit = (void*)request->io_Unit;
+    DiskUnit* unit = (void*)request->io_Unit;
     struct SCSICmd* scsi = request->io_Data;
 
     for (unsigned i = 0; i < sizeof(unit->sense); ++i) {
@@ -101,21 +98,10 @@ static void paddedString(UBYTE* output, const char* input, ULONG length)
     }
 }
 
-static LONG flushDisk(struct SataUnit* unit)
-{
-    const struct AtaIdentity* identity = &unit->port->identity;
-
-    if (identity->flush_command) {
-        return commandAhci(unit->port, ATA_FLUSH, 0, 0);
-    }
-
-    return identity->write_cache ? IOERR_NOCMD : 0;
-}
-
 void performScsi(struct IOStdReq* request)
 {
-    struct SataUnit* unit = (void*)request->io_Unit;
-    const struct AtaIdentity* identity = &unit->port->identity;
+    DiskUnit* unit = (void*)request->io_Unit;
+    const struct AtaIdentity* identity = diskIdentity(unit);
 
     if (request->io_Length != sizeof(struct SCSICmd) ||
         !validBuffer(request->io_Data, sizeof(struct SCSICmd))) {
@@ -157,7 +143,7 @@ void performScsi(struct IOStdReq* request)
 
     switch (cdb[0]) {
         case 0x00: // TEST UNIT READY.
-            if (unit->port->failed) {
+            if (diskFailed(unit)) {
                 checkCondition(request, 2, 4);
             }
 
@@ -226,7 +212,7 @@ void performScsi(struct IOStdReq* request)
                 goto invalid;
             }
 
-            writeBig(data, unit->block_count - 1 > 0xffffffffUL ? 0xffffffffUL : unit->block_count - 1, 4);
+            writeBig(data, diskBlocks(unit) - 1 > 0xffffffffUL ? 0xffffffffUL : diskBlocks(unit) - 1, 4);
             writeBig(data + 4, identity->sector_bytes, 4);
             replyData(request, data, 8, 8);
             break;
@@ -236,7 +222,7 @@ void performScsi(struct IOStdReq* request)
                 goto invalid;
             }
 
-            writeBig(data, unit->block_count - 1, 8);
+            writeBig(data, diskBlocks(unit) - 1, 8);
             writeBig(data + 8, identity->sector_bytes, 4);
             replyData(request, data, 32, readBig(cdb + 10, 4));
             break;
@@ -258,7 +244,7 @@ void performScsi(struct IOStdReq* request)
 
             if (!(cdb[1] & 8)) {
                 data[ten ? 7 : 3] = 8;
-                writeBig(data + count + 1, unit->block_count > 0xffffff ? 0xffffff : unit->block_count, 3);
+                writeBig(data + count + 1, diskBlocks(unit) > 0xffffff ? 0xffffff : diskBlocks(unit), 3);
                 writeBig(data + count + 5, identity->sector_bytes, 3);
                 count += 8;
             }
@@ -266,8 +252,8 @@ void performScsi(struct IOStdReq* request)
             // Translate LBA capacity into geometry for partitioning tools. Round
             // cylinders down: a geometry-derived partition must never extend
             // beyond the last sector. Small media still get a nonzero cylinder.
-            ULONG sectors = unit->block_count < 63 ? unit->block_count : 63;
-            uint64_t tracks = unit->block_count / sectors;
+            ULONG sectors = diskBlocks(unit) < 63 ? diskBlocks(unit) : 63;
+            uint64_t tracks = diskBlocks(unit) / sectors;
             ULONG heads = tracks < 255 ? tracks : 255;
             uint64_t cylinders = tracks / heads;
 
@@ -347,7 +333,7 @@ void performScsi(struct IOStdReq* request)
                 break;
             }
 
-            if (lba > unit->block_count || count > unit->block_count - lba ||
+            if (lba > diskBlocks(unit) || count > diskBlocks(unit) - lba ||
                 lba > UINT64_MAX / identity->sector_bytes) {
                 checkCondition(request, 5, 0x21);
                 break;

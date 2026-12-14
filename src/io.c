@@ -1,13 +1,16 @@
 /* SPDX-License-Identifier: MPL-2.0 */
-#include "sata.h"
-
-#include <exec/errors.h>
-#include <devices/trackdisk.h>
+#include "disk_io.h"
 #include <devices/newstyle.h>
 #include <devices/scsidisk.h>
 
-#define __NOLIBBASE__
-#include <proto/exec.h>
+#ifdef __amigaos4__
+// OS4 uses unprefixed field names for the same query layout.
+#define nsdqr_DevQueryFormat DevQueryFormat
+#define nsdqr_SizeAvailable SizeAvailable
+#define nsdqr_DeviceType DeviceType
+#define nsdqr_DeviceSubType DeviceSubType
+#define nsdqr_SupportedCommands SupportedCommands
+#endif
 
 #ifndef TD_READ64
 #define TD_READ64 24
@@ -20,12 +23,10 @@ static const UWORD supported[] = {CMD_READ, CMD_WRITE, CMD_UPDATE, CMD_CLEAR,
     TD_PROTSTATUS, TD_MOTOR, TD_READ64, TD_WRITE64, TD_FORMAT64,
     NSCMD_DEVICEQUERY, NSCMD_TD_READ64, NSCMD_TD_WRITE64, NSCMD_TD_FORMAT64, HD_SCSICMD, 0};
 
-LONG transferBlocks(struct SataUnit* unit, APTR data, uint64_t offset, ULONG length, BOOL write, ULONG* actual)
+LONG transferBlocks(DiskUnit* unit, APTR data, uint64_t offset, ULONG length, BOOL write, ULONG* actual)
 {
-    struct SataController* controller = unit->controller;
-    struct ExecBase* SysBase = controller->base->exec_base;
-    struct AhciPort* port = unit->port;
-    ULONG sector_bytes = port->identity.sector_bytes;
+    const struct AtaIdentity* identity = diskIdentity(unit);
+    ULONG sector_bytes = identity->sector_bytes;
     *actual = 0;
 
     if (!sector_bytes || offset % sector_bytes || length % sector_bytes) {
@@ -35,7 +36,7 @@ LONG transferBlocks(struct SataUnit* unit, APTR data, uint64_t offset, ULONG len
     uint64_t lba = offset / sector_bytes;
     ULONG count = length / sector_bytes;
 
-    if (lba > unit->block_count || count > unit->block_count - lba) {
+    if (lba > diskBlocks(unit) || count > diskBlocks(unit) - lba) {
         return TDERR_SeekError;
     }
 
@@ -43,34 +44,36 @@ LONG transferBlocks(struct SataUnit* unit, APTR data, uint64_t offset, ULONG len
         return IOERR_BADADDRESS;
     }
 
-    lba += unit->start_block;
-
     ULONG maximum = AHCI_BUFFER_BYTES / sector_bytes;
 
-    if (!port->identity.lba48 && maximum > 256) {
+    if (!identity->lba48 && maximum > 256) {
         maximum = 256;
     }
 
     while (count) {
-        if (controller->abort) {
+        if (diskAborted(unit)) {
             return IOERR_ABORTED;
+        }
+
+        if (diskFailed(unit)) {
+            return TDERR_NotSpecified;
         }
 
         ULONG chunk = count < maximum ? count : maximum;
         ULONG bytes = chunk * sector_bytes;
 
         if (write) {
-            CopyMem((UBYTE*)data + *actual, port->buffer, bytes);
+            copyDiskBuffer(unit, (UBYTE*)data + *actual, bytes, TRUE);
         }
 
-        LONG error = commandAhci(port, write ? ATA_WRITE : ATA_READ, lba, chunk);
+        LONG error = issueCommand(unit, write ? ATA_WRITE : ATA_READ, lba, chunk);
 
         if (error) {
             return error;
         }
 
         if (!write) {
-            CopyMem(port->buffer, (UBYTE*)data + *actual, bytes);
+            copyDiskBuffer(unit, (UBYTE*)data + *actual, bytes, FALSE);
         }
 
         *actual += bytes;
@@ -83,8 +86,8 @@ LONG transferBlocks(struct SataUnit* unit, APTR data, uint64_t offset, ULONG len
 
 void performIO(struct IOStdReq* request)
 {
-    struct SataUnit* unit = (void*)request->io_Unit;
-    struct AtaIdentity* identity = &unit->port->identity;
+    DiskUnit* unit = (void*)request->io_Unit;
+    const struct AtaIdentity* identity = diskIdentity(unit);
     ULONG high = request->io_Actual;
 
     request->io_Actual = 0;
@@ -118,12 +121,7 @@ void performIO(struct IOStdReq* request)
         }
 
         case CMD_UPDATE:
-            if (identity->flush_command) {
-                request->io_Error = commandAhci(unit->port, ATA_FLUSH, 0, 0);
-            } else if (identity->write_cache) {
-                request->io_Error = IOERR_NOCMD;
-            }
-
+            request->io_Error = flushDisk(unit);
             break;
         case CMD_CLEAR: // No software write-back cache.
         case TD_CHANGENUM:
@@ -131,7 +129,7 @@ void performIO(struct IOStdReq* request)
         case TD_PROTSTATUS:
             break;
         case TD_CHANGESTATE:
-            request->io_Actual = unit->port->failed;
+            request->io_Actual = diskFailed(unit);
             break;
         case TD_GETDRIVETYPE:
             request->io_Actual = DG_DIRECT_ACCESS;
@@ -145,7 +143,7 @@ void performIO(struct IOStdReq* request)
             struct DriveGeometry* geometry = request->io_Data;
             *geometry = (struct DriveGeometry){0};
             geometry->dg_SectorSize = identity->sector_bytes;
-            geometry->dg_TotalSectors = unit->block_count > 0xffffffffUL ? 0xffffffffUL : unit->block_count;
+            geometry->dg_TotalSectors = diskBlocks(unit) > 0xffffffffUL ? 0xffffffffUL : diskBlocks(unit);
 
             // Linear logical geometry; RDB's partition geometry remains authoritative.
             geometry->dg_Cylinders = geometry->dg_TotalSectors;

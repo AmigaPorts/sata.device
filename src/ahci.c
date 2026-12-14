@@ -12,33 +12,6 @@
 #include <proto/exec.h>
 #include <proto/pcie.h>
 
-enum {
-    HBA_CAP = 0,
-    HBA_GHC = 4,
-    HBA_IS = 8,
-    HBA_PI = 12,
-    HBA_VS = 16,
-    HBA_CAP2 = 36,
-    HBA_BOHC = 40,
-    PORT_CLB = 0,
-    PORT_CLBU = 4,
-    PORT_FB = 8,
-    PORT_FBU = 12,
-    PORT_IS = 16,
-    PORT_IE = 20,
-    PORT_CMD = 24,
-    PORT_TFD = 32,
-    PORT_SIG = 36,
-    PORT_SSTS = 40,
-    PORT_SCTL = 44,
-    PORT_SERR = 48,
-    PORT_SACT = 52,
-    PORT_CI = 56
-};
-
-#define PORT_ERRORS 0x79000010UL
-#define PORT_INTERRUPTS (PORT_ERRORS | 0x0040004fUL)
-
 static ULONG readRegister(struct AhciController* controller, UBYTE* registers, ULONG offset)
 {
     struct Library* PCIEBase = controller->pci_base;
@@ -83,30 +56,29 @@ static BOOL waitRegister(struct AhciController* controller, UBYTE* registers, UL
     return FALSE;
 }
 
+static uint32_t readInterruptRegister(void* context, uint32_t offset)
+{
+    struct AhciController* controller = context;
+
+    return readRegister(controller, controller->registers, offset);
+}
+
+static void writeInterruptRegister(void* context, uint32_t offset, uint32_t value)
+{
+    struct AhciController* controller = context;
+
+    writeRegister(controller, controller->registers, offset, value);
+}
+
 static ULONG interruptServer(ULONG irq asm("d0"), struct AhciController* controller asm("a1"),
     struct ExecBase* SysBase asm("a6"))
 {
     (void)irq;
 
-    ULONG pending = readRegister(controller, controller->registers, HBA_IS) & controller->implemented;
-
-    if (!pending) {
+    if (!acknowledgeAhciInterrupt(&controller->interrupts, controller->implemented)) {
         return 0;
     }
 
-    for (unsigned i = 0; i < 32; ++i) {
-        if (!(pending & (1UL << i))) {
-            continue;
-        }
-
-        struct AhciPort* port = &controller->ports[i];
-        ULONG status = readRegister(controller, port->registers, PORT_IS);
-
-        port->pending |= status;
-        writeRegister(controller, port->registers, PORT_IS, status);
-    }
-
-    writeRegister(controller, controller->registers, HBA_IS, pending);
     Signal(controller->task, 1UL << controller->signal);
 
     return 1;
@@ -391,7 +363,7 @@ BOOL openAhci(struct AhciController* controller, struct ExecBase* exec_base,
             continue;
         }
 
-        if (0x100 + (i + 1) * 0x80 > size) {
+        if (ahciPortOffset(i + 1) > size) {
             goto fail;
         }
 
@@ -399,7 +371,7 @@ BOOL openAhci(struct AhciController* controller, struct ExecBase* exec_base,
 
         port->controller = controller;
         port->number = i;
-        port->registers = controller->registers + 0x100 + i * 0x80;
+        port->registers = controller->registers + ahciPortOffset(i);
         controller->implemented |= 1UL << i;
 
         if (!stopPort(port)) {
@@ -417,6 +389,9 @@ BOOL openAhci(struct AhciController* controller, struct ExecBase* exec_base,
     }
 
     controller->vectors = TRUE;
+    controller->interrupts.context = controller;
+    controller->interrupts.read = readInterruptRegister;
+    controller->interrupts.write = writeInterruptRegister;
     controller->interrupt.is_Node.ln_Type = NT_INTERRUPT;
     controller->interrupt.is_Node.ln_Name = "sata.device";
     controller->interrupt.is_Data = controller;
@@ -481,7 +456,7 @@ BOOL openAhciPort(struct AhciPort* port)
         return FALSE;
     }
 
-    port->allocation_size = AHCI_BUFFER_BYTES + 4096;
+    port->allocation_size = AHCI_ALLOCATION_BYTES;
     port->allocation = AllocateDMAMemoryForBoard(controller->board, port->allocation_size, 0);
 
     if (!port->allocation) {
@@ -489,36 +464,28 @@ BOOL openAhciPort(struct AhciPort* port)
     }
 
     ULONG start = (ULONG)pci_logic_to_physic_addr(port->allocation, controller->board);
-    ULONG adjustment = (0UL - start) & 1023;
+    ULONG last = (ULONG)pci_logic_to_physic_addr(port->allocation + port->allocation_size - 1, controller->board);
 
-    if (!start || port->allocation_size - 1 > ~start ||
-        (ULONG)pci_logic_to_physic_addr(port->allocation + port->allocation_size - 1, controller->board) !=
-            start + port->allocation_size - 1) {
+    if (!initAhciDma(&port->dma, port->allocation, port->allocation_size, start, last)) {
         goto fail;
     }
-
-    port->command_list = port->allocation + adjustment;
-    port->dma_address = start + adjustment;
-    port->received_fis = port->command_list + 1024;
-    port->command_table = port->command_list + 1280;
-    port->buffer = port->command_list + 2048;
 
     for (ULONG i = 0; i < port->allocation_size; ++i) {
         port->allocation[i] = 0;
     }
 
-    ULONG bytes = 2048;
+    ULONG bytes = AHCI_DATA_OFFSET;
 
-    CachePreDMA(port->command_list, &bytes, 0);
-    CachePostDMA(port->command_list, &bytes, 0);
+    CachePreDMA(port->dma.command_list, &bytes, 0);
+    CachePostDMA(port->dma.command_list, &bytes, 0);
 
-    if (bytes != 2048) {
+    if (bytes != AHCI_DATA_OFFSET) {
         goto fail;
     }
 
-    writeRegister(controller, port->registers, PORT_CLB, port->dma_address);
+    writeRegister(controller, port->registers, PORT_CLB, port->dma.bus);
     writeRegister(controller, port->registers, PORT_CLBU, 0);
-    writeRegister(controller, port->registers, PORT_FB, port->dma_address + 1024);
+    writeRegister(controller, port->registers, PORT_FB, port->dma.bus + AHCI_FIS_OFFSET);
     writeRegister(controller, port->registers, PORT_FBU, 0);
     writeRegister(controller, port->registers, PORT_SERR, ~0UL);
     writeRegister(controller, port->registers, PORT_IS, ~0UL);
@@ -528,7 +495,7 @@ BOOL openAhciPort(struct AhciPort* port)
     writeRegister(controller, port->registers, PORT_CMD, command | 0x11);
     port->running = TRUE;
 
-    if (commandAhci(port, ATA_IDENTIFY, 0, 0) || !identifyAta(port->buffer, &port->identity) ||
+    if (commandAhci(port, ATA_IDENTIFY, 0, 0) || !identifyAta(port->dma.buffer, &port->identity) ||
         port->identity.sector_bytes > AHCI_BUFFER_BYTES) {
         goto fail;
     }
@@ -565,41 +532,40 @@ LONG commandAhci(struct AhciPort* port, enum AtaOperation operation, uint64_t lb
         return TDERR_DriveInUse;
     }
 
-    struct AhciRegion region = {port->dma_address + 2048, bytes};
-
-    if (!buildAhciCommand(port->command_list, port->command_table, 256, port->dma_address + 1280,
-            FALSE, fis, operation == ATA_WRITE, &region, bytes ? 1 : 0)) {
+    if (!prepareAhciDma(&port->dma, fis, operation == ATA_WRITE, bytes)) {
         return TDERR_NotSpecified;
     }
 
-    ULONG data_length = bytes, header_length = 32, table_length = 256;
+    ULONG data_length = bytes, header_length = 32, table_length = AHCI_TABLE_BYTES;
     ULONG cache_flags = operation == ATA_WRITE ? DMA_ReadFromRAM : 0;
 
     if (bytes) {
-        CachePreDMA(port->buffer, &data_length, cache_flags);
+        CachePreDMA(port->dma.buffer, &data_length, cache_flags);
     }
 
-    CachePreDMA(port->command_table, &table_length, DMA_ReadFromRAM);
-    CachePreDMA(port->command_list, &header_length, 0);
+    CachePreDMA(port->dma.command_table, &table_length, DMA_ReadFromRAM);
+    CachePreDMA(port->dma.command_list, &header_length, 0);
 
-    if (data_length != bytes || table_length != 256 || header_length != 32) {
+    if (data_length != bytes || table_length != AHCI_TABLE_BYTES || header_length != 32) {
         if (bytes) {
-            CachePostDMA(port->buffer, &data_length, cache_flags);
+            CachePostDMA(port->dma.buffer, &data_length, cache_flags);
         }
 
-        CachePostDMA(port->command_list, &header_length, 0);
-        CachePostDMA(port->command_table, &table_length, DMA_ReadFromRAM);
+        CachePostDMA(port->dma.command_list, &header_length, 0);
+        CachePostDMA(port->dma.command_table, &table_length, DMA_ReadFromRAM);
 
         return TDERR_NotSpecified;
     }
 
     struct timerequest* timer = controller->timer_request;
+    volatile uint32_t* pending = &controller->interrupts.pending[port->number];
 
     timer->tr_node.io_Command = TR_ADDREQUEST;
     timer->tr_time.tv_secs = operation == ATA_FLUSH ? 120 : 30;
     timer->tr_time.tv_micro = 0;
+
     Disable();
-    port->pending = 0;
+    *pending = 0;
     SetSignal(0, 1UL << controller->signal);
     writeRegister(controller, port->registers, PORT_IS, ~0UL);
     Enable();
@@ -609,7 +575,7 @@ LONG commandAhci(struct AhciPort* port, enum AtaOperation operation, uint64_t lb
     BOOL timed_out = FALSE;
 
     for (;;) {
-        if (port->pending & PORT_ERRORS) {
+        if (*pending & PORT_ERRORS) {
             break;
         }
 
@@ -632,7 +598,7 @@ LONG commandAhci(struct AhciPort* port, enum AtaOperation operation, uint64_t lb
     WaitIO(&timer->tr_node);
 
     ULONG status = readRegister(controller, port->registers, PORT_TFD);
-    BOOL failed = timed_out || (port->pending & PORT_ERRORS) || (status & 0x21);
+    BOOL failed = timed_out || (*pending & PORT_ERRORS) || (status & 0x21);
 
     if (failed) {
         port->failed = TRUE;
@@ -645,18 +611,15 @@ LONG commandAhci(struct AhciPort* port, enum AtaOperation operation, uint64_t lb
     }
 
     if (bytes) {
-        CachePostDMA(port->buffer, &data_length, cache_flags);
+        CachePostDMA(port->dma.buffer, &data_length, cache_flags);
     }
 
-    CachePostDMA(port->command_list, &header_length, 0);
-    CachePostDMA(port->command_table, &table_length, DMA_ReadFromRAM);
+    CachePostDMA(port->dma.command_list, &header_length, 0);
+    CachePostDMA(port->dma.command_table, &table_length, DMA_ReadFromRAM);
 
     // A cleared slot does not excuse a short transfer. Never report unread
     // bytes from a reused DMA buffer as successful disk data.
-    ULONG transferred = (ULONG)port->command_list[4] | (ULONG)port->command_list[5] << 8 |
-        (ULONG)port->command_list[6] << 16 | (ULONG)port->command_list[7] << 24;
-
-    if (!failed && transferred != bytes) {
+    if (!failed && ahciTransferred(&port->dma) != bytes) {
         return TDERR_NotSpecified;
     }
 

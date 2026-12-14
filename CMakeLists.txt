@@ -7,11 +7,36 @@ set(CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
 include(CPM-init)
 
 get_verstring(VERSTRING)
-option(SATA_DEBUG "Enable Exec raw serial diagnostics (requires a configured serial backend)" OFF)
 
 if(NOT TARGET pcie)
     CPMGetPackage(pcie.library)
 endif()
+
+if(AMIGAOS4)
+    add_library(sata_media STATIC
+        src/ata.c
+        src/ahci_dma.c
+        src/ahci_irq.c
+        src/io.c
+        src/scsi.c
+        src/os4/memory.c
+        src/os4/transfer.c
+        src/os4/controller.c
+        src/os4/discovery.c
+        src/os4/device.c
+        src/os4/port.c
+        src/os4/volume.c
+        src/partition.c
+        src/rdb_reader.c
+    )
+    target_include_directories(sata_media PRIVATE include/private)
+    target_link_libraries(sata_media PRIVATE pcie gcc)
+    target_compile_options(sata_media PRIVATE -O2 -ffreestanding -fno-common -msdata=none -Wall -Wextra -Werror)
+    add_subdirectory(src/os4)
+    return()
+endif()
+
+option(SATA_DEBUG "Enable Exec raw serial diagnostics (requires a configured serial backend)" OFF)
 
 # Set default install prefix to ./install subdirectory
 if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
@@ -21,6 +46,8 @@ endif()
 add_library(sata_transport OBJECT
     src/ata.c
     src/ahci.c
+    src/ahci_dma.c
+    src/ahci_irq.c
 )
 
 target_include_directories(sata_transport PRIVATE include/private)
@@ -38,6 +65,7 @@ add_executable(sata.device
     src/partition.c
     src/container.c
     src/rdb.c
+    src/rdb_reader.c
     src/hunk.c
     src/end.c
 )

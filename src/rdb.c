@@ -6,6 +6,7 @@
  */
 #include "sata.h"
 #include "hunk.h"
+#include "rdb_reader.h"
 
 #include <exec/memory.h>
 #include <devices/hardblocks.h>
@@ -17,38 +18,13 @@
 #include <proto/exec.h>
 #include <proto/expansion.h>
 
-struct Rdb {
-    struct SataUnit* unit;
-    ULONG bytes, low, high, partitions, filesystems;
-    UBYTE* block;
-};
-
-static BOOL readBlock(struct Rdb* rdb, ULONG number, ULONG type, ULONG minimum)
+static BOOL readSector(void* context, ULONG number, UBYTE* block)
 {
-    if (number < rdb->low || number > rdb->high || number >= rdb->unit->block_count) {
-        return FALSE;
-    }
-
+    struct SataUnit* unit = context;
+    ULONG bytes = unit->port->identity.sector_bytes;
     ULONG actual;
 
-    if (transferBlocks(rdb->unit, rdb->block, (uint64_t)number * rdb->bytes, rdb->bytes, FALSE, &actual) ||
-        actual != rdb->bytes) {
-        return FALSE;
-    }
-
-    const ULONG* words = (void*)rdb->block;
-
-    if (words[0] != type || words[1] < minimum || words[1] > rdb->bytes / 4) {
-        return FALSE;
-    }
-
-    ULONG sum = 0;
-
-    for (ULONG i = 0; i < words[1]; ++i) {
-        sum += words[i];
-    }
-
-    return !sum;
+    return !transferBlocks(unit, block, (uint64_t)number * bytes, bytes, FALSE, &actual) && actual == bytes;
 }
 
 static struct FileSysEntry* findFilesystem(struct FileSysResource* resource, ULONG type)
@@ -68,7 +44,8 @@ static struct FileSysEntry* findFilesystem(struct FileSysResource* resource, ULO
 
 static struct FileSysEntry* loadFilesystem(struct Rdb* rdb, ULONG type)
 {
-    struct ExecBase* SysBase = rdb->unit->controller->base->exec_base;
+    struct SataUnit* unit = rdb->context;
+    struct ExecBase* SysBase = unit->controller->base->exec_base;
     struct FileSysResource* resource = OpenResource(FSRNAME);
 
     if (!resource) {
@@ -84,7 +61,7 @@ static struct FileSysEntry* loadFilesystem(struct Rdb* rdb, ULONG type)
     ULONG header = rdb->filesystems, budget = rdb->high - rdb->low + 1;
 
     while (header != 0xffffffffUL && budget--) {
-        if (!readBlock(rdb, header, IDNAME_FILESYSHEADER, 43)) {
+        if (!readRdbBlock(rdb, header, IDNAME_FILESYSHEADER, 43)) {
             break;
         }
 
@@ -106,7 +83,7 @@ static struct FileSysEntry* loadFilesystem(struct Rdb* rdb, ULONG type)
         ULONG limit = rdb->high - rdb->low + 1;
 
         while (block != 0xffffffffUL && blocks < limit) {
-            if (!readBlock(rdb, block, IDNAME_LOADSEG, 5)) {
+            if (!readRdbBlock(rdb, block, IDNAME_LOADSEG, 5)) {
                 break;
             }
 
@@ -136,7 +113,7 @@ static struct FileSysEntry* loadFilesystem(struct Rdb* rdb, ULONG type)
         block = filesystem.fhb_SegListBlocks;
 
         for (ULONG i = 0; i < blocks; ++i) {
-            if (!readBlock(rdb, block, IDNAME_LOADSEG, 5)) {
+            if (!readRdbBlock(rdb, block, IDNAME_LOADSEG, 5)) {
                 break;
             }
 
@@ -239,74 +216,21 @@ void mountPartitions(struct SataUnit* unit)
         return;
     }
 
-    struct Rdb rdb = {.unit = unit, .bytes = unit->port->identity.sector_bytes, .low = 0,
-        .high = RDB_LOCATION_LIMIT - 1};
+    struct Rdb rdb = {.context = unit, .read = readSector, .blocks = unit->block_count,
+        .bytes = unit->port->identity.sector_bytes};
 
     rdb.block = AllocMem(rdb.bytes, MEMF_PUBLIC);
 
-    if (!rdb.block) {
-        goto done;
-    }
-
-    BOOL found = FALSE;
-
-    for (unsigned i = 0; i < RDB_LOCATION_LIMIT; ++i) {
-        if (!readBlock(&rdb, i, IDNAME_RIGIDDISK, 38)) {
-            continue;
-        }
-
-        const struct RigidDiskBlock* disk = (void*)rdb.block;
-
-        if (disk->rdb_BlockBytes != rdb.bytes || disk->rdb_RDBBlocksHi < disk->rdb_RDBBlocksLo ||
-            disk->rdb_RDBBlocksHi == 0xffffffffUL || disk->rdb_RDBBlocksHi >= unit->block_count) {
-            continue;
-        }
-
-        rdb.low = disk->rdb_RDBBlocksLo;
-        rdb.high = disk->rdb_RDBBlocksHi;
-        rdb.partitions = disk->rdb_PartitionList;
-        rdb.filesystems = disk->rdb_FileSysHeaderList;
-        found = TRUE;
-        break;
-    }
-
-    if (!found) {
+    if (!findRdb(&rdb)) {
         sataLog("[sata] No valid RDB\n");
         goto done;
     }
 
-    ULONG block = rdb.partitions, budget = rdb.high - rdb.low + 1;
+    struct PartitionBlock partition;
 
-    while (block != 0xffffffffUL && budget--) {
-        if (!readBlock(&rdb, block, IDNAME_PARTITION, 49)) {
-            break;
-        }
-
-        struct PartitionBlock partition = *(struct PartitionBlock*)rdb.block;
-
-        block = partition.pb_Next;
-
-        if (partition.pb_Flags & PBFF_NOMOUNT) {
-            continue;
-        }
-
+    while (nextRdbPartition(&rdb, &partition) > 0) {
         ULONG* environment = partition.pb_Environment;
         ULONG words = environment[DE_TABLESIZE] + 1;
-
-        if (words <= DE_DOSTYPE || words > sizeof(partition.pb_Environment) / sizeof(ULONG) ||
-            partition.pb_SummedLongs < offsetof(struct PartitionBlock, pb_Environment) / 4 + words ||
-            environment[DE_SECORG] || !environment[DE_NUMHEADS] || !environment[DE_BLKSPERTRACK] ||
-            environment[DE_UPPERCYL] < environment[DE_LOWCYL] || !partition.pb_DriveName[0] ||
-            partition.pb_DriveName[0] > 31 || environment[DE_SIZEBLOCK] != rdb.bytes / 4) {
-            continue;
-        }
-
-        uint64_t per_cylinder = (uint64_t)environment[DE_NUMHEADS] * environment[DE_BLKSPERTRACK];
-
-        if ((uint64_t)environment[DE_UPPERCYL] + 1 > unit->block_count / per_cylinder) {
-            continue;
-        }
-
         struct FileSysEntry* filesystem = loadFilesystem(&rdb, environment[DE_DOSTYPE]);
 
         // DOS may have a built-in filesystem. RDB filesystems take precedence

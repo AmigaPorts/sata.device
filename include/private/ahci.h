@@ -5,21 +5,17 @@
 #include <exec/interrupts.h>
 #include <devices/timer.h>
 #include <libraries/openpci.h>
-#include "ata.h"
+#include "ahci_dma.h"
+#include "ahci_irq.h"
 
-#define AHCI_BUFFER_BYTES 65536UL
 struct AhciController;
 struct AhciPort {
     struct AhciController* controller;
     UBYTE* registers;
     UBYTE* allocation;
-    UBYTE* command_list;
-    UBYTE* received_fis;
-    UBYTE* command_table;
-    UBYTE* buffer;
-    ULONG allocation_size, dma_address;
+    struct AhciDma dma;
+    ULONG allocation_size;
     ULONG number;
-    volatile ULONG pending;
     BOOL running, failed;
     struct AtaIdentity identity;
 };
@@ -33,6 +29,7 @@ struct AhciController {
     struct MsgPort* timer_port;
     struct timerequest* timer_request;
     struct Interrupt interrupt;
+    struct AhciInterrupts interrupts;
     BYTE signal;
     const char* error;
     UBYTE* registers;
