@@ -44,6 +44,9 @@ APTR deviceInit(ULONG seglist asm("a0"), struct ExecBase* SysBase asm("a6"))
     }
 
     struct Library* PCIEBase = OpenLibrary("pcie.library", 2);
+    if (!PCIEBase) {
+        PCIEBase = OpenLibrary("bcmpcie.library", 2);
+    }
 
     if (!PCIEBase) {
         Permit();
