@@ -19,7 +19,7 @@ if(AMIGAOS4)
         src/ahci_irq.c
         src/io.c
         src/scsi.c
-        src/os4/memory.c
+        src/memory.c
         src/os4/transfer.c
         src/os4/controller.c
         src/os4/discovery.c
@@ -48,6 +48,7 @@ add_library(sata_transport OBJECT
     src/ahci.c
     src/ahci_dma.c
     src/ahci_irq.c
+    src/memory.c
 )
 
 target_include_directories(sata_transport PRIVATE include/private)
