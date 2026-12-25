@@ -448,14 +448,6 @@ BOOL openAhciPort(struct AhciPort* port)
         return FALSE;
     }
 
-    if (readRegister(controller, port->registers, PORT_SIG) != 0x00000101) {
-        return FALSE;
-    }
-
-    if (!waitRegister(controller, port->registers, PORT_TFD, 0x88, 0, 30000)) {
-        return FALSE;
-    }
-
     port->allocation_size = AHCI_ALLOCATION_BYTES;
     port->allocation = AllocateDMAMemoryForBoard(controller->board, port->allocation_size, 0);
 
@@ -488,10 +480,17 @@ BOOL openAhciPort(struct AhciPort* port)
     writeRegister(controller, port->registers, PORT_FB, port->dma.bus + AHCI_FIS_OFFSET);
     writeRegister(controller, port->registers, PORT_FBU, 0);
     writeRegister(controller, port->registers, PORT_SERR, ~0UL);
+    writeRegister(controller, port->registers, PORT_CMD, command | 0x10);
+
+    // PORT_SIG and PORT_TFD are valid once the first D2H FIS has been received.
+    if (!waitRegister(controller, port->registers, PORT_TFD, 0x88, 0, 30000) ||
+        readRegister(controller, port->registers, PORT_SIG) != 0x00000101) {
+        goto fail;
+    }
+
     writeRegister(controller, port->registers, PORT_IS, ~0UL);
     writeRegister(controller, controller->registers, HBA_IS, 1UL << port->number);
     writeRegister(controller, port->registers, PORT_IE, PORT_INTERRUPTS);
-    writeRegister(controller, port->registers, PORT_CMD, command | 0x10);
     writeRegister(controller, port->registers, PORT_CMD, command | 0x11);
     port->running = TRUE;
 
