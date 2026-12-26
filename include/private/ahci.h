@@ -35,7 +35,7 @@ struct AhciController {
     UBYTE* registers;
     ULONG register_size, implemented, capabilities;
     UWORD saved_command;
-    BOOL claimed, configured, vectors, server;
+    BOOL claimed, configured, vectors, server, master_pending;
     struct AhciPort ports[32];
 };
 

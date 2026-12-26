@@ -66,6 +66,8 @@ void controllerTask(void)
     sataLog("\n");
 
     if (controller->queue && openAhci(&controller->ahci, SysBase, controller->base->pci_base, controller->board)) {
+        BOOL online = FALSE;
+
         for (unsigned i = 0; i < 32; ++i) {
             if (!(controller->ahci.implemented & (1UL << i))) {
                 continue;
@@ -79,6 +81,7 @@ void controllerTask(void)
 
             struct SataUnit* unit = &controller->units[i];
 
+            online = TRUE;
             unit->controller = controller;
             unit->port = port;
             unit->block_count = port->identity.sectors;
@@ -100,6 +103,12 @@ void controllerTask(void)
             sataLog("\n");
             mountPartitions(unit);
             findContainerUnits(unit);
+        }
+
+        // A failed DMA allocation can leave an initialized HBA without a
+        // usable disk. Stop it only after checking every port on this HBA.
+        if (!online && !resetAhci(&controller->ahci)) {
+            sataLog("[sata] Could not confirm bus mastering disabled\n");
         }
     } else {
         sataLog("[sata] Controller unavailable: ");

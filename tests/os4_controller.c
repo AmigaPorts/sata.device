@@ -15,7 +15,11 @@
 
 enum {
     NO_FAULT, NO_PORT, NO_REQUEST, OPEN_ERROR, NO_TIMER, BUSY, NO_REGION, BIOS_TIMEOUT,
-    NO_MASTER, BAD_DMA, STUCK, RESTORE_ERROR, RELEASE_ERROR
+    NO_MASTER, BAD_DMA, STUCK, RESTORE_ERROR, RELEASE_ERROR, IGNORE_DISABLE, RESTART_FIS,
+    LATE_COMMAND, LATE_TAG, LOST_OWNERSHIP, BIOS_RETURN, BIOS_DURING_STOP,
+    SHORT_MAP, MAP_CHANGE, RESET_DURING_SCAN, BIOS_ON_DISABLE,
+    MASTER_BIOS, MASTER_BUSY, MASTER_LOST, MASTER_COMMAND, MASTER_TAG, MASTER_RESTART, MASTER_STUCK,
+    MASTER_MAP_CHANGE, MASTER_RESET
 };
 
 static struct MsgPort reply;
@@ -28,7 +32,7 @@ static ULONG* const port = registers + 0x200 / 4;
 static UBYTE data[AHCI_ALLOCATION_BYTES] __attribute__((aligned(1024)));
 static unsigned fault, stage, mapped, master, pinned, depth, waits, engines;
 static unsigned dma_requests;
-static UWORD command;
+static UWORD command, expected_command;
 static struct Library library;
 static struct PCIEIFace* interface;
 static unsigned opened, acquired, allocated, fail_at, requests, commands;
@@ -186,7 +190,7 @@ static BOOL owner(struct PCIEIFace* self, struct pci_dev* dev, struct TagItem* t
             return FALSE;
         }
     } else {
-        CHECK(board.owner && !command && !mapped && !pinned);
+        CHECK(board.owner && command == expected_command && !mapped && !pinned);
         if (fault == RELEASE_ERROR) {
             return FALSE;
         }
@@ -229,7 +233,7 @@ static APTR region(struct PCIEIFace* self, struct pci_dev* dev, ULONG address, U
 static void unmap(struct PCIEIFace* self, struct pci_dev* dev, APTR ptr)
 {
     (void)self;
-    CHECK(dev == &board && ptr == registers && mapped && !command && !depth);
+    CHECK(dev == &board && ptr == registers && mapped && command == expected_command && !depth);
     mapped = 0;
 }
 
@@ -244,6 +248,26 @@ static void writeWord(struct PCIEIFace* self, UBYTE reg, UWORD value, struct pci
 {
     (void)self;
     CHECK(dev == &board && reg == 4 && mapped && !depth && !(value & 4));
+    if (command & PCI_MASTER) {
+        if (fault == MASTER_RESTART) {
+            CHECK(port[PORT_CMD / 4] == CMD_FIS_ENABLE);
+        } else {
+            CHECK(!((port[PORT_CMD / 4] | registers[(0x100 + PORT_CMD) / 4]) & 0xc011));
+        }
+
+        if (fault == IGNORE_DISABLE || fault == MASTER_STUCK) {
+            return;
+        }
+
+        if (fault == RESTART_FIS) {
+            registers[(0x100 + PORT_CMD) / 4] |= CMD_FIS_ENABLE;
+        }
+
+        if (fault == BIOS_RETURN) {
+            registers[HBA_BOHC / 4] |= BIOS_OWNED;
+        }
+    }
+
     if (value || fault != RESTORE_ERROR) {
         command = value;
     }
@@ -258,6 +282,29 @@ static BOOL enableMaster(struct PCIEIFace* self, struct pci_dev* dev)
     if (fault != NO_MASTER) {
         command |= 4;
     }
+
+    switch (fault) {
+        case MASTER_BIOS:
+        case MASTER_STUCK:
+            registers[HBA_BOHC / 4] |= BIOS_OWNED;
+            break;
+        case MASTER_BUSY:
+            registers[HBA_BOHC / 4] |= BIOS_BUSY;
+            break;
+        case MASTER_LOST:
+            registers[HBA_BOHC / 4] = 0;
+            break;
+        case MASTER_COMMAND:
+            port[PORT_CI / 4] = 1;
+            break;
+        case MASTER_TAG:
+            port[PORT_SACT / 4] = 1;
+            break;
+        case MASTER_RESTART:
+            port[PORT_CMD / 4] = CMD_FIS_ENABLE;
+            break;
+    }
+
     return TRUE;
 }
 
@@ -268,17 +315,58 @@ static ULONG readLong(struct PCIEIFace* self, APTR address)
     CHECK(mapped && (command & 2) && offset < sizeof(registers) && !(offset & 3));
     CHECK(offset < 0x180 || offset >= 0x200);
     CHECK(offset != HBA_CAP2 || registers[HBA_VS / 4] >= 0x10200);
+    CHECK(offset != HBA_BOHC || (registers[HBA_VS / 4] >= 0x10200 && (registers[HBA_CAP2 / 4] & 1)));
+    CHECK(fault != SHORT_MAP || offset < 0x100);
+
+    if (offset == 0x200 + PORT_SACT) {
+        if (fault == MAP_CHANGE) {
+            registers[HBA_PI / 4] = 4;
+        } else if (fault == RESET_DURING_SCAN) {
+            registers[HBA_GHC / 4] |= HBA_RESET;
+        } else if (command & PCI_MASTER) {
+            if (fault == MASTER_MAP_CHANGE) {
+                registers[HBA_PI / 4] = 4;
+            } else if (fault == MASTER_RESET) {
+                registers[HBA_GHC / 4] |= HBA_RESET;
+            }
+        }
+    }
+
     return registers[offset / 4];
 }
 
 static void writeLong(struct PCIEIFace* self, ULONG value, APTR address)
 {
+    CHECK(fault < MASTER_BIOS || !(command & PCI_MASTER));
     ULONG old = readLong(self, address);
     ULONG offset = (ULONG)address - (ULONG)registers;
     if (offset == HBA_BOHC) {
         CHECK((value & 2) && !(value & 8));
     } else {
         CHECK(!(registers[HBA_BOHC / 4] & 0x11));
+    }
+
+    if (fault == LATE_COMMAND || fault == LATE_TAG) {
+        CHECK(offset < 0x200);
+        if (offset == 0x100 + PORT_IS) {
+            unsigned active = fault == LATE_COMMAND ? PORT_CI : PORT_SACT;
+            port[active / 4] = 1;
+        }
+    }
+
+    if (fault == BIOS_DURING_STOP && offset == 0x100 + PORT_CMD) {
+        registers[HBA_BOHC / 4] |= BIOS_BUSY;
+    }
+
+    if (fault == BIOS_ON_DISABLE && offset == HBA_GHC) {
+        registers[HBA_BOHC / 4] |= BIOS_OWNED;
+    }
+
+    if (fault == LOST_OWNERSHIP) {
+        CHECK(offset < 0x200);
+        if (offset == 0x100 + PORT_IS) {
+            registers[HBA_BOHC / 4] = 0;
+        }
     }
 
     if (offset >= 0x100) {
@@ -401,14 +489,128 @@ int main(void)
     CHECK(!openPolledAhciController(&controller, &exec, &pci, &board));
     CHECK(waits == 3 && !master && !engines && registers[HBA_GHC / 4] == 0x80000002);
     port[PORT_SACT / 4] = 0;
+    fault = SHORT_MAP;
     registers[HBA_PI / 4] |= 8;
     CHECK(!openPolledAhciController(&controller, &exec, &pci, &board));
     CHECK(!master && !engines);
     registers[HBA_PI / 4] = 5;
+
+    // The final queue read or interrupt disable can invalidate the scan.
+    for (fault = MAP_CHANGE; fault <= BIOS_ON_DISABLE; ++fault) {
+        CHECK(!openPolledAhciController(&controller, &exec, &pci, &board));
+        CHECK(!master && !engines && !mapped && !board.owner && !command);
+        CHECK(registers[HBA_PI / 4] == (fault == MAP_CHANGE ? 4 : 5));
+        CHECK(!!(registers[HBA_GHC / 4] & HBA_RESET) == (fault == RESET_DURING_SCAN));
+        CHECK(!!(registers[HBA_GHC / 4] & HBA_INTERRUPTS) == (fault != BIOS_ON_DISABLE));
+        CHECK(!!(registers[HBA_BOHC / 4] & BIOS_OWNED) == (fault == BIOS_ON_DISABLE));
+
+        registers[HBA_PI / 4] = 5;
+        registers[HBA_GHC / 4] = HBA_AHCI | HBA_INTERRUPTS;
+        registers[HBA_BOHC / 4] = OS_OWNED;
+    }
+
+    // Firmware becomes busy between stopping commands and FIS reception.
+    command = expected_command = PCI_MEMORY | PCI_MASTER;
+    fault = BIOS_DURING_STOP;
+    CHECK(!openPolledAhciController(&controller, &exec, &pci, &board));
+    CHECK(command == expected_command && !master && !mapped && !board.owner);
+    CHECK(registers[(0x100 + PORT_CMD) / 4] == CMD_FIS_ENABLE);
+
+    // Lose the semaphore between ports, then separately observe firmware
+    // reasserting ownership after bus mastering has been turned off.
+    registers[HBA_BOHC / 4] = OS_OWNED;
+    fault = LOST_OWNERSHIP;
+    CHECK(!openPolledAhciController(&controller, &exec, &pci, &board));
+    CHECK(command == expected_command && !master && !mapped && !board.owner);
+    CHECK(port[PORT_CMD / 4] == 0x11 && !registers[HBA_BOHC / 4]);
+
+    expected_command = PCI_MEMORY;
+    fault = BIOS_RETURN;
+    CHECK(!openPolledAhciController(&controller, &exec, &pci, &board));
+    CHECK(command == expected_command && !master && !mapped && !board.owner);
+    CHECK(registers[HBA_BOHC / 4] & BIOS_OWNED);
+
+    registers[HBA_BOHC / 4] = 0;
+    command = expected_command = 0;
     registers[HBA_VS / 4] = 0x10100;
     fault = NO_MASTER;
     CHECK(!openPolledAhciController(&controller, &exec, &pci, &board));
     CHECK(master == 1 && !command && !stage && !board.owner);
+
+    // A busy firmware port must keep its original command. Once the
+    // engines are ours, a failed disable must block the new DMA request.
+    command = expected_command = PCI_MEMORY | PCI_MASTER;
+    port[PORT_CI / 4] = 1;
+    fault = NO_FAULT;
+    CHECK(!openPolledAhciController(&controller, &exec, &pci, &board));
+    CHECK(command == expected_command && master == 1 && !board.owner);
+    port[PORT_CI / 4] = 0;
+
+    // Port 2 becomes busy after port 0 has stopped. No write to port 2
+    // or change to the inherited command is safe at this point.
+    for (fault = LATE_COMMAND; fault <= LATE_TAG; ++fault) {
+        unsigned active = fault == LATE_COMMAND ? PORT_CI : PORT_SACT;
+
+        port[PORT_CMD / 4] = CMD_LIST_ENABLE | CMD_FIS_ENABLE;
+        CHECK(!openPolledAhciController(&controller, &exec, &pci, &board));
+        CHECK(port[active / 4] == 1 && port[PORT_CMD / 4] == (CMD_LIST_ENABLE | CMD_FIS_ENABLE));
+        CHECK(command == expected_command && master == 1 && !mapped && !board.owner);
+        port[active / 4] = 0;
+    }
+
+    expected_command = PCI_MEMORY;
+    port[PORT_CMD / 4] = CMD_LIST_ENABLE | CMD_FIS_ENABLE;
+    fault = IGNORE_DISABLE;
+    CHECK(!openPolledAhciController(&controller, &exec, &pci, &board));
+    CHECK(command == (PCI_MEMORY | PCI_MASTER) && master == 1 && mapped && board.owner);
+    fault = NO_FAULT;
+    CHECK(closePolledAhciController(&controller));
+    CHECK(command == PCI_MEMORY && !board.owner);
+
+    command |= PCI_MASTER;
+    fault = RESTART_FIS;
+    CHECK(!openPolledAhciController(&controller, &exec, &pci, &board));
+    CHECK(command == PCI_MEMORY && master == 1 && !mapped && !board.owner);
+    CHECK(registers[(0x100 + PORT_CMD) / 4] & CMD_FIS_ENABLE);
+
+    fault = NO_FAULT;
+    command |= PCI_MASTER;
+    CHECK(openPolledAhciController(&controller, &exec, &pci, &board));
+    CHECK(master == 2 && command == (PCI_MEMORY | PCI_MASTER));
+    CHECK(closePolledAhciController(&controller));
+    CHECK(command == PCI_MEMORY && !board.owner);
+
+    // Change the handoff during the master request or its final port
+    // check. No unit may start or write AHCI registers after the change.
+    registers[HBA_VS / 4] = 0x10300;
+    for (fault = MASTER_BIOS; fault <= MASTER_RESET; ++fault) {
+        unsigned previous = master;
+        registers[HBA_BOHC / 4] = OS_OWNED;
+        CHECK(!openPolledAhciController(&controller, &exec, &pci, &board));
+        CHECK(!controller.ready && master == previous + 1 && !pinned && !dma_requests);
+        if (fault == MASTER_STUCK) {
+            CHECK(board.owner && mapped && command == (PCI_MEMORY | PCI_MASTER));
+            fault = MASTER_BIOS;
+            CHECK(closePolledAhciController(&controller));
+            fault = MASTER_STUCK;
+        }
+
+        CHECK(!mapped && !board.owner && !stage && command == PCI_MEMORY);
+        CHECK(port[PORT_CI / 4] == (fault == MASTER_COMMAND));
+        CHECK(port[PORT_SACT / 4] == (fault == MASTER_TAG));
+        CHECK(port[PORT_CMD / 4] == (fault == MASTER_RESTART ? CMD_FIS_ENABLE : 0));
+        CHECK(registers[HBA_PI / 4] == (fault == MASTER_MAP_CHANGE ? 4 : 5));
+        CHECK(registers[HBA_GHC / 4] == (HBA_AHCI | (fault == MASTER_RESET ? HBA_RESET : 0)));
+        registers[HBA_PI / 4] = 5;
+        registers[HBA_GHC / 4] = HBA_AHCI;
+        port[PORT_CI / 4] = 0;
+        port[PORT_SACT / 4] = 0;
+        port[PORT_CMD / 4] = 0;
+    }
+
+    registers[HBA_BOHC / 4] = 0;
+    registers[HBA_VS / 4] = 0x10100;
+    command = expected_command = 0;
 
     fault = BAD_DMA;
     CHECK(openPolledAhciController(&controller, &exec, &pci, &board));

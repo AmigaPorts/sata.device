@@ -6,10 +6,6 @@
 #include <interfaces/timer.h>
 
 enum {
-    CMD_LIST_ENABLE = 1,
-    CMD_FIS_ENABLE = 0x10,
-    CMD_FIS_RUNNING = 0x4000,
-    CMD_LIST_RUNNING = 0x8000,
     TASK_BUSY = 0x88,
     TASK_ERROR = 0x21
 };
@@ -96,7 +92,7 @@ static int waitPort(struct AhciPolledPort* port, struct ExecIFace* exec, uint32_
 int stopPolledAhciEngines(struct AhciPolledPort* port, struct ExecIFace* exec)
 {
     uint32_t command = readPort(port, PORT_CMD);
-    if (command == UINT32_MAX) {
+    if (command == UINT32_MAX || !ahciOwnershipHeld(port->registers)) {
         return 0;
     }
 
@@ -107,7 +103,7 @@ int stopPolledAhciEngines(struct AhciPolledPort* port, struct ExecIFace* exec)
     }
 
     command = readPort(port, PORT_CMD);
-    if (command == UINT32_MAX) {
+    if (command == UINT32_MAX || !ahciOwnershipHeld(port->registers)) {
         return 0;
     }
 

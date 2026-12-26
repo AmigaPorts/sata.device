@@ -75,7 +75,8 @@ static ULONG interruptServer(ULONG irq asm("d0"), struct AhciController* control
 {
     (void)irq;
 
-    if (!acknowledgeAhciInterrupt(&controller->interrupts, controller->implemented)) {
+    if (!controller->configured ||
+        !acknowledgeAhciInterrupt(&controller->interrupts, controller->implemented)) {
         return 0;
     }
 
@@ -87,21 +88,30 @@ static ULONG interruptServer(ULONG irq asm("d0"), struct AhciController* control
 static BOOL stopPort(struct AhciPort* port)
 {
     struct AhciController* controller = port->controller;
+    ULONG command = readRegister(controller, port->registers, PORT_CMD);
+
+    if (command == UINT32_MAX || !ahciOwnershipHeld(&controller->interrupts)) {
+        return FALSE;
+    }
 
     writeRegister(controller, port->registers, PORT_IE, 0);
 
-    ULONG command = readRegister(controller, port->registers, PORT_CMD);
+    // An idle engine can still access its buffers while enabled.
+    writeRegister(controller, port->registers, PORT_CMD, command & ~CMD_LIST_ENABLE);
 
-    writeRegister(controller, port->registers, PORT_CMD, command & ~1UL);
-
-    if (!waitRegister(controller, port->registers, PORT_CMD, 0x8000, 0, 500)) {
+    if (!waitRegister(controller, port->registers, PORT_CMD, CMD_LIST_RUNNING | CMD_LIST_ENABLE, 0, 500)) {
         return FALSE;
     }
 
     command = readRegister(controller, port->registers, PORT_CMD);
-    writeRegister(controller, port->registers, PORT_CMD, command & ~0x10UL);
 
-    if (!waitRegister(controller, port->registers, PORT_CMD, 0x4000, 0, 500)) {
+    if (command == UINT32_MAX || !ahciOwnershipHeld(&controller->interrupts)) {
+        return FALSE;
+    }
+
+    writeRegister(controller, port->registers, PORT_CMD, command & ~CMD_FIS_ENABLE);
+
+    if (!waitRegister(controller, port->registers, PORT_CMD, CMD_FIS_RUNNING | CMD_FIS_ENABLE, 0, 500)) {
         return FALSE;
     }
 
@@ -146,15 +156,53 @@ static void releaseInterrupts(struct AhciController* controller)
     controller->server = controller->vectors = FALSE;
 }
 
-// A warm CPU reset leaves PCI hardware running. Do not use the worker's
-// timer request, signals or DMA allocator from the rebooting task.
-void resetAhci(struct AhciController* controller)
+// Keep DMA memory and interrupt bindings until the controller confirms
+// it can no longer issue bus-master transactions.
+static BOOL disableBusMaster(struct AhciController* controller)
 {
-    if (!controller->configured) {
-        return;
+    struct Library* PCIEBase = controller->pci_base;
+    UWORD command = pci_read_config_word(PCI_COMMAND, controller->board);
+
+    if (command == UINT16_MAX) {
+        return FALSE;
     }
 
-    struct Library* PCIEBase = controller->pci_base;
+    if (command & PCI_MASTER) {
+        pci_write_config_word(PCI_COMMAND, command & ~PCI_MASTER, controller->board);
+        command = pci_read_config_word(PCI_COMMAND, controller->board);
+
+        if (command == UINT16_MAX || (command & PCI_MASTER)) {
+            return FALSE;
+        }
+    }
+
+    return TRUE;
+}
+
+// A failed master request can leave the PCI bit set. No driver buffers
+// have been installed yet. Do not stop or acknowledge a changed HBA.
+static BOOL cancelMasterRequest(struct AhciController* controller)
+{
+    if (controller->master_pending) {
+        if (!disableBusMaster(controller)) {
+            return FALSE;
+        }
+
+        controller->master_pending = FALSE;
+        releaseInterrupts(controller);
+    }
+
+    return TRUE;
+}
+
+// Stop an empty controller or prepare for a warm CPU reset. Keep ownership
+// and DMA allocations. The rebooting task cannot use the worker's timer.
+BOOL resetAhci(struct AhciController* controller)
+{
+    if (!controller->configured) {
+        return cancelMasterRequest(controller);
+    }
+
     UBYTE* registers = controller->registers;
     writeRegister(controller, registers, HBA_GHC, readRegister(controller, registers, HBA_GHC) & ~2UL);
 
@@ -168,7 +216,7 @@ void resetAhci(struct AhciController* controller)
         writeRegister(controller, port, PORT_CMD, readRegister(controller, port, PORT_CMD) & ~1UL);
 
         // Only disable FIS reception once command processing has stopped.
-        // PCI bus mastering is disabled even if a port fails to stop.
+        // Still attempt to disable bus mastering if a port fails to stop.
         ULONG command = readRegister(controller, port, PORT_CMD);
 
         if (!(command & 0x8000)) {
@@ -176,15 +224,23 @@ void resetAhci(struct AhciController* controller)
         }
     }
 
-    UWORD command = pci_read_config_word(4, controller->board);
-    pci_write_config_word(4, command & ~4U, controller->board);
+    if (!disableBusMaster(controller)) {
+        return FALSE;
+    }
+
     releaseInterrupts(controller);
+
+    return TRUE;
 }
 
 BOOL closeAhci(struct AhciController* controller)
 {
     struct ExecBase* SysBase = controller->exec_base;
     struct Library* PCIEBase = controller->pci_base;
+
+    if (!cancelMasterRequest(controller)) {
+        return FALSE;
+    }
 
     if (controller->configured) {
         // Keep ownership and all DMA allocations if any engine cannot stop.
@@ -195,8 +251,18 @@ BOOL closeAhci(struct AhciController* controller)
             }
         }
 
-        writeRegister(controller, controller->registers, HBA_GHC,
-            readRegister(controller, controller->registers, HBA_GHC) & ~2UL);
+        ULONG control = readRegister(controller, controller->registers, HBA_GHC);
+
+        if (control == UINT32_MAX) {
+            return FALSE;
+        }
+
+        writeRegister(controller, controller->registers, HBA_GHC, control & ~HBA_INTERRUPTS);
+
+        if (!disableBusMaster(controller) ||
+            (readRegister(controller, controller->registers, HBA_GHC) & HBA_INTERRUPTS)) {
+            return FALSE;
+        }
 
         for (unsigned i = 0; i < 32; ++i) {
             if ((controller->implemented & (1UL << i)) && !closeAhciPort(&controller->ports[i])) {
@@ -210,7 +276,20 @@ BOOL closeAhci(struct AhciController* controller)
     releaseInterrupts(controller);
 
     if (controller->registers) {
-        pci_write_config_word(4, controller->saved_command, controller->board);
+        UWORD command = pci_read_config_word(PCI_COMMAND, controller->board);
+
+        if (command == UINT16_MAX) {
+            return FALSE;
+        }
+
+        if (command != controller->saved_command) {
+            pci_write_config_word(PCI_COMMAND, controller->saved_command, controller->board);
+
+            if (pci_read_config_word(PCI_COMMAND, controller->board) != controller->saved_command) {
+                return FALSE;
+            }
+        }
+
         ReleasePCIRegion(controller->board, controller->registers);
         controller->registers = NULL;
     }
@@ -322,6 +401,14 @@ BOOL openAhci(struct AhciController* controller, struct ExecBase* exec_base,
         goto fail;
     }
 
+    controller->error = "PCI command";
+    controller->saved_command = pci_read_config_word(PCI_COMMAND, board);
+
+    if (controller->saved_command == UINT16_MAX) {
+        goto fail;
+    }
+
+    controller->error = "PCI region";
     controller->registers = ObtainPCIRegion(board, (ULONG)bus, size);
 
     if (!controller->registers) {
@@ -329,42 +416,65 @@ BOOL openAhci(struct AhciController* controller, struct ExecBase* exec_base,
     }
 
     controller->register_size = size;
-    controller->saved_command = pci_read_config_word(4, board);
-    pci_write_config_word(4, controller->saved_command | 2, board);
+
+    if (!(controller->saved_command & PCI_MEMORY)) {
+        controller->error = "PCI memory access";
+        pci_write_config_word(PCI_COMMAND, controller->saved_command | PCI_MEMORY, board);
+        if (pci_read_config_word(PCI_COMMAND, board) != (controller->saved_command | PCI_MEMORY)) {
+            goto fail;
+        }
+    }
+
     controller->error = "AHCI version";
 
     ULONG version = readRegister(controller, controller->registers, HBA_VS);
 
-    if (version == ~0UL || version < 0x10000 || version >= 0x20000) {
+    if (version < 0x10000 || version >= 0x20000) {
         goto fail;
     }
 
     controller->error = "BIOS ownership handoff";
 
     // BIOS ownership is optional in AHCI >= 1.2. Do not touch CAP2 on older HBAs.
-    if (version >= 0x10200 && (readRegister(controller, controller->registers, HBA_CAP2) & 1)) {
-        writeRegister(controller, controller->registers, HBA_BOHC,
-            readRegister(controller, controller->registers, HBA_BOHC) | 2);
+    ULONG capabilities = version >= 0x10200 ? readRegister(controller, controller->registers, HBA_CAP2) : 0;
+    if (capabilities == UINT32_MAX) {
+        goto fail;
+    }
 
-        if (!waitRegister(controller, controller->registers, HBA_BOHC, 0x11, 0, 2000)) {
+    if (capabilities & 1) {
+        ULONG ownership = readRegister(controller, controller->registers, HBA_BOHC);
+        if (ownership == UINT32_MAX) {
+            goto fail;
+        }
+
+        // Leave the write-one-to-clear ownership change bit alone. Wait for
+        // the OS semaphore as well as both firmware bits to settle.
+        writeRegister(controller, controller->registers, HBA_BOHC, (ownership & ~OWNERSHIP_CHANGED) | OS_OWNED);
+        if (!waitRegister(controller, controller->registers, HBA_BOHC,
+                BIOS_OWNED | OS_OWNED | BIOS_BUSY, OS_OWNED, 2025)) {
             goto fail;
         }
     }
 
-    writeRegister(controller, controller->registers, HBA_GHC, 0x80000000UL);
-    controller->configured = TRUE;
+    controller->error = "AHCI port handoff";
+    controller->interrupts.context = controller;
+    controller->interrupts.read = readInterruptRegister;
+    controller->interrupts.write = writeInterruptRegister;
+    controller->interrupts.check_ownership = capabilities & 1;
+
+    ULONG implemented = prepareAhciPorts(&controller->interrupts, size);
+    if (!implemented) {
+        goto fail;
+    }
+
+    BOOL stopped = TRUE;
+
     controller->capabilities = readRegister(controller, controller->registers, HBA_CAP);
     controller->error = "port engine stop";
-
-    ULONG implemented = readRegister(controller, controller->registers, HBA_PI);
 
     for (unsigned i = 0; i < 32; ++i) {
         if (!(implemented & (1UL << i))) {
             continue;
-        }
-
-        if (ahciPortOffset(i + 1) > size) {
-            goto fail;
         }
 
         struct AhciPort* port = &controller->ports[i];
@@ -372,16 +482,51 @@ BOOL openAhci(struct AhciController* controller, struct ExecBase* exec_base,
         port->controller = controller;
         port->number = i;
         port->registers = controller->registers + ahciPortOffset(i);
-        controller->implemented |= 1UL << i;
 
-        if (!stopPort(port)) {
+        // A request can appear while we wait for a previous port. Leave
+        // this port and the inherited master bit alone in that case.
+        if (!ahciPortIdle(&controller->interrupts, i)) {
             goto fail;
+        }
+
+        controller->implemented |= 1UL << i;
+        stopped = stopPort(port);
+        if (!ahciOwnershipHeld(&controller->interrupts)) {
+            goto fail;
+        }
+
+        if (!stopped) {
+            break;
         }
 
         writeRegister(controller, port->registers, PORT_IS, ~0UL);
     }
 
+    // Once we have taken over the engines, teardown must stop them and
+    // leave mastering off. This includes retrying a failed engine stop.
+    controller->saved_command &= ~PCI_MASTER;
+    controller->configured = TRUE;
+
+    if (!stopped) {
+        goto fail;
+    }
+
     writeRegister(controller, controller->registers, HBA_IS, implemented);
+
+    // Firmware can leave bus mastering enabled. After stopping every
+    // engine, confirm it is off before installing interrupts or requesting
+    // DMA through pci_set_master.
+    controller->error = "PCI bus master handoff";
+
+    if (!disableBusMaster(controller) ||
+        pci_read_config_word(PCI_COMMAND, board) != (controller->saved_command | PCI_MEMORY)) {
+        goto fail;
+    }
+
+    // The engines and bus master are off and we have no DMA allocations.
+    // If handoff changes during interrupt setup, unwind the PCI bindings
+    // without stopping a newly active engine or clearing its interrupts.
+    controller->configured = FALSE;
     controller->error = "PCI interrupt allocation";
 
     if (AllocIntVectors(board, 1, 1, PCI_IRQ_MSI | PCI_IRQ_INTX) != 1) {
@@ -389,9 +534,6 @@ BOOL openAhci(struct AhciController* controller, struct ExecBase* exec_base,
     }
 
     controller->vectors = TRUE;
-    controller->interrupts.context = controller;
-    controller->interrupts.read = readInterruptRegister;
-    controller->interrupts.write = writeInterruptRegister;
     controller->interrupt.is_Node.ln_Type = NT_INTERRUPT;
     controller->interrupt.is_Node.ln_Name = "sata.device";
     controller->interrupt.is_Data = controller;
@@ -403,15 +545,38 @@ BOOL openAhci(struct AhciController* controller, struct ExecBase* exec_base,
     }
 
     controller->server = TRUE;
+    controller->error = "AHCI port handoff";
+
+    if (!ahciPortsStopped(&controller->interrupts, implemented)) {
+        goto fail;
+    }
+
     controller->error = "PCI bus mastering";
+    controller->master_pending = TRUE;
 
     if (!pci_set_master(board)) {
         goto fail;
     }
 
+    // A successful PCI access does not guarantee the HBA accepted the bit.
+    UWORD command = pci_read_config_word(PCI_COMMAND, board);
+    if (command == UINT16_MAX || (command & (PCI_MEMORY | PCI_MASTER)) != (PCI_MEMORY | PCI_MASTER)) {
+        goto fail;
+    }
+
+    // PCI command readback alone cannot confirm the handoff survived
+    // the request. Recheck all ports before enabling interrupt delivery.
+    controller->error = "AHCI port handoff";
+    if (!ahciPortsStopped(&controller->interrupts, implemented)) {
+        goto fail;
+    }
+
+    controller->master_pending = FALSE;
+    controller->configured = TRUE;
+
     // AddIntVectorServer activates delivery. MSI per-vector masking is optional;
     // requiring UnmaskIntVector would reject HBAs without that PCI capability.
-    writeRegister(controller, controller->registers, HBA_GHC, 0x80000002UL);
+    writeRegister(controller, controller->registers, HBA_GHC, HBA_AHCI | HBA_INTERRUPTS);
     controller->error = NULL;
 
     return TRUE;
@@ -463,10 +628,16 @@ BOOL openAhciPort(struct AhciPort* port)
         return FALSE;
     }
 
-    ULONG start = (ULONG)pci_logic_to_physic_addr(port->allocation, controller->board);
-    ULONG last = (ULONG)pci_logic_to_physic_addr(port->allocation + port->allocation_size - 1, controller->board);
+    UBYTE* end = port->allocation + port->allocation_size - 1;
+    APTR first_bus = pci_logic_to_physic_addr(port->allocation, controller->board);
+    APTR last_bus = pci_logic_to_physic_addr(end, controller->board);
 
-    if (!initAhciDma(&port->dma, port->allocation, port->allocation_size, start, last)) {
+    // Both ends of a 64-bit PCI range can lose the same high bits at the
+    // Classic APTR boundary and still appear contiguous.
+    if (!first_bus || !last_bus ||
+        pci_physic_to_logic_addr(first_bus, controller->board) != port->allocation ||
+        pci_physic_to_logic_addr(last_bus, controller->board) != end ||
+        !initAhciDma(&port->dma, port->allocation, port->allocation_size, (ULONG)first_bus, (ULONG)last_bus)) {
         goto fail;
     }
 

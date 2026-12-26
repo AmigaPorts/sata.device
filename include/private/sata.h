@@ -43,7 +43,7 @@ struct SataBase {
     APTR previous_cold_reboot;
 };
 
-void resetAhci(struct AhciController* controller);
+BOOL resetAhci(struct AhciController* controller);
 
 extern const char deviceName[];
 extern const char deviceId[];

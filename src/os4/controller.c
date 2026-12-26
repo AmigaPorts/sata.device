@@ -8,19 +8,6 @@
 #include <interfaces/timer.h>
 #include <libraries/pcitags.h>
 
-enum {
-    PCI_COMMAND = 4,
-    PCI_MEMORY = 2,
-    PCI_MASTER = 4,
-    HBA_RESET = 1,
-    HBA_INTERRUPTS = 2,
-    HBA_AHCI = 0x80000000U,
-    BIOS_OWNED = 1,
-    OS_OWNED = 2,
-    OWNERSHIP_CHANGED = 8,
-    BIOS_BUSY = 16
-};
-
 static uint32_t readRegister(void* context, uint32_t offset)
 {
     struct AhciPolledController* controller = context;
@@ -106,6 +93,8 @@ static int claimBoard(struct AhciPolledController* controller)
 
 static int requestOwnership(struct AhciPolledController* controller)
 {
+    controller->io.check_ownership = 0;
+
     uint32_t version = readRegister(controller, HBA_VS);
     if (version < 0x10000 || version >= 0x20000) {
         return 0;
@@ -138,6 +127,7 @@ static int requestOwnership(struct AhciPolledController* controller)
         }
 
         if (!(value & (BIOS_OWNED | BIOS_BUSY))) {
+            controller->io.check_ownership = 1;
             return 1;
         }
 
@@ -153,45 +143,9 @@ static int requestOwnership(struct AhciPolledController* controller)
 
 static int preparePorts(struct AhciPolledController* controller)
 {
-    uint32_t control = readRegister(controller, HBA_GHC);
-    if (control & HBA_RESET) {
-        return 0;
-    }
-
-    if (!(control & HBA_AHCI)) {
-        writeRegister(controller, HBA_GHC, HBA_AHCI);
-        control = readRegister(controller, HBA_GHC);
-        if ((control & (HBA_AHCI | HBA_RESET)) != HBA_AHCI) {
-            return 0;
-        }
-    }
-
-    uint32_t ports = readRegister(controller, HBA_PI);
+    uint32_t ports = prepareAhciPorts(&controller->io, controller->size);
     if (!ports) {
         return 0;
-    }
-
-    // Validate all ports before touching any command engine. A firmware
-    // request still in flight must not be aborted or given new DMA buffers.
-    for (unsigned i = 0; i < 32; ++i) {
-        if (!(ports & (UINT32_C(1) << i))) {
-            continue;
-        }
-
-        uint32_t base = ahciPortOffset(i);
-        if (ahciPortOffset(i + 1) > controller->size || readRegister(controller, base + PORT_CI) ||
-            readRegister(controller, base + PORT_SACT)) {
-            return 0;
-        }
-    }
-
-    // Disable delivery only after checking for outstanding commands.
-    if (control & HBA_INTERRUPTS) {
-        writeRegister(controller, HBA_GHC, HBA_AHCI);
-        control = readRegister(controller, HBA_GHC);
-        if ((control & (HBA_AHCI | HBA_INTERRUPTS | HBA_RESET)) != HBA_AHCI) {
-            return 0;
-        }
     }
 
     for (unsigned i = 0; i < 32; ++i) {
@@ -205,7 +159,11 @@ static int preparePorts(struct AhciPolledController* controller)
         port->delay = controller->delay;
         port->number = i;
 
-        if (!stopPolledAhciEngines(port, controller->exec)) {
+        if (!ahciPortIdle(&controller->io, i) || !stopPolledAhciEngines(port, controller->exec)) {
+            return 0;
+        }
+
+        if (!ahciOwnershipHeld(&controller->io)) {
             return 0;
         }
 
@@ -214,7 +172,20 @@ static int preparePorts(struct AhciPolledController* controller)
 
     writeRegister(controller, HBA_IS, ports);
     controller->implemented = ports;
-    return 1;
+
+    // All engines have stopped. Leave mastering off on close, even if it
+    // was enabled by firmware, and require a fresh request to start DMA.
+    controller->command &= ~PCI_MASTER;
+    UWORD disabled = controller->command | PCI_MEMORY;
+    struct PCIEIFace* pci = controller->pci;
+    UWORD command = pci->pci_read_config_word(PCI_COMMAND, controller->board);
+
+    if (command == (disabled | PCI_MASTER)) {
+        pci->pci_write_config_word(PCI_COMMAND, disabled, controller->board);
+        command = pci->pci_read_config_word(PCI_COMMAND, controller->board);
+    }
+
+    return command == disabled && ahciPortsStopped(&controller->io, ports);
 }
 
 int openPolledAhciController(struct AhciPolledController* controller, struct ExecIFace* exec,
@@ -233,7 +204,8 @@ int openPolledAhciController(struct AhciPolledController* controller, struct Exe
 
     if (!openTimer(controller) || !claimBoard(controller) || !requestOwnership(controller) ||
         !preparePorts(controller) || !pci->pci_set_master(board) ||
-        pci->pci_read_config_word(PCI_COMMAND, board) != (controller->command | PCI_MEMORY | PCI_MASTER)) {
+        pci->pci_read_config_word(PCI_COMMAND, board) != (controller->command | PCI_MEMORY | PCI_MASTER) ||
+        !ahciPortsStopped(&controller->io, controller->implemented)) {
         closePolledAhciController(controller);
         return 0;
     }

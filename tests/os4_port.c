@@ -19,7 +19,8 @@ static uint32_t registers[BAR_SIZE / 4];
 static uint32_t* const port = registers + PORT_BASE / 4;
 static unsigned depth, writes, delays, clock_reads;
 static ULONG ticks, tick_step = 1000;
-static int stuck, fail_delay, complete, short_read, error;
+static uint32_t stuck;
+static int fail_delay, complete, short_read, error;
 static enum { ON_DELAY, ON_ISSUE, ON_CLOCK, ON_STATUS } completion;
 
 static void finishCommand(void)
@@ -58,10 +59,9 @@ static void writeRegister(void* context, uint32_t offset, uint32_t value)
     }
 
     if (offset == PORT_BASE + PORT_CMD) {
-        if (stuck) {
-            value |= old & 0x8000;
-        } else if (!(value & 1)) {
-            value &= ~0x8000U;
+        value |= old & stuck;
+        if (!(value & CMD_LIST_ENABLE) && !(stuck & CMD_LIST_RUNNING)) {
+            value &= ~CMD_LIST_RUNNING;
             port[PORT_CI / 4] = 0;
         }
     }
@@ -224,12 +224,23 @@ int main(void)
     CHECK(startPolledAhciPort(&disk, &exec, &dma));
     complete = 0;
     error = 1;
-    stuck = 1;
-    port[PORT_CMD / 4] |= 0x8000;
+    stuck = CMD_LIST_RUNNING;
+    port[PORT_CMD / 4] |= CMD_LIST_RUNNING;
     delays = 0;
     CHECK(!commandPolledAhci(&disk, ATA_READ, 0, 1));
     CHECK(delays == 501 && !disk.running && depth == 4 && disk.transfer.active);
     CHECK(port[PORT_CLB / 4] == dma.bus && port[PORT_CI / 4] == 1);
+
+    // Even when idle, an engine that ignored a disable write still owns its buffers.
+    port[PORT_CMD / 4] = CMD_LIST_ENABLE | CMD_FIS_ENABLE;
+    stuck = CMD_LIST_ENABLE;
+    CHECK(!closePolledAhciPort(&disk));
+    CHECK(depth == 4 && disk.transfer.active && port[PORT_CLB / 4] == dma.bus);
+
+    stuck = CMD_FIS_ENABLE;
+    CHECK(!closePolledAhciPort(&disk));
+    CHECK(depth == 4 && disk.transfer.active && port[PORT_FB / 4] == dma.bus + AHCI_FIS_OFFSET);
+
     stuck = 0;
     CHECK(closePolledAhciPort(&disk) && !depth && !disk.transfer.dma);
     CHECK(closePolledAhciPort(&disk));
