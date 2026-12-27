@@ -2,7 +2,7 @@
 #include <stddef.h>
 
 // GCC can emit calls for aggregate initialization and structure assignment.
-// A Kickstart module has no C runtime during cold start.
+// Neither the Classic nor the OS4 module has a C runtime during cold start.
 void* memset(void* destination, int value, size_t size)
 {
     unsigned char* bytes = destination;

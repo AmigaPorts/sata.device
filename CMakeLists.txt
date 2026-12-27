@@ -19,7 +19,7 @@ if(AMIGAOS4)
         src/ahci_irq.c
         src/io.c
         src/scsi.c
-        src/os4/memory.c
+        src/memory.c
         src/os4/transfer.c
         src/os4/controller.c
         src/os4/discovery.c
@@ -43,11 +43,13 @@ if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
     set(CMAKE_INSTALL_PREFIX "${CMAKE_SOURCE_DIR}/install" CACHE PATH "Install path" FORCE)
 endif()
 
-add_library(sata_transport OBJECT
+# Pull in the freestanding memory routines only when GCC emits calls to them.
+add_library(sata_transport STATIC
     src/ata.c
     src/ahci.c
     src/ahci_dma.c
     src/ahci_irq.c
+    src/memory.c
 )
 
 target_include_directories(sata_transport PRIVATE include/private)
