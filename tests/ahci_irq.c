@@ -158,6 +158,15 @@ static int testChangedHandoff(void)
 
         CHECK(!ahciPortsStopped(&io, hba.ports));
         CHECK(!hba.failed && hba.reads == 4 && !hba.writes);
+
+        hba = changes[change];
+        hba.control = HBA_AHCI | HBA_INTERRUPTS;
+        hba.ports = UINT32_C(0x80000001);
+        hba.ownership = OS_OWNED;
+        hba.on_disable = 1;
+
+        CHECK(!beginAhciShutdown(&io, hba.ports));
+        CHECK(!hba.failed && !hba.reads && hba.writes == 1);
     }
 
     return 0;
@@ -169,6 +178,21 @@ static int testHandoff(void)
     const uint32_t enabled = UINT32_C(0x80000002);
     struct Handoff hba = { .control = enabled, .ports = ports };
     struct AhciInterrupts io = { .context = &hba, .read = readHandoff, .write = writeHandoff };
+
+    CHECK(!beginAhciShutdown(&io, 0));
+    CHECK(!beginAhciShutdown(&io, 1));
+    hba.control |= HBA_RESET;
+    CHECK(!beginAhciShutdown(&io, ports));
+    CHECK(!hba.writes);
+
+    hba.control = enabled;
+    hba.ignore = 1;
+    CHECK(!beginAhciShutdown(&io, ports));
+    hba.ignore = 0;
+    CHECK(beginAhciShutdown(&io, ports));
+    CHECK(beginAhciShutdown(&io, ports));
+    CHECK(!hba.failed && !hba.ownership_reads && hba.writes == 2 && hba.control == HBA_AHCI);
+    hba = (struct Handoff){ .control = enabled, .ports = ports };
 
     // Every truncated port map must fail before reading even port 0.
     for (unsigned i = 0; i < 32; ++i) {
@@ -242,6 +266,7 @@ static int testHandoff(void)
         CHECK(!prepareAhciPorts(&io, 0x1100));
         CHECK(!ahciOwnershipHeld(&io));
         CHECK(!ahciPortsStopped(&io, ports));
+        CHECK(!beginAhciShutdown(&io, ports));
     }
 
     hba.ownership = OS_OWNED | OWNERSHIP_CHANGED;

@@ -21,7 +21,9 @@ static void coldReboot(struct ExecBase* SysBase asm("a6"))
     for (struct Node* node = base->controllers.lh_Head; node->ln_Succ; node = node->ln_Succ) {
         struct SataController* controller = (void*)node;
 
-        resetAhci(&controller->ahci);
+        if (!resetAhci(&controller->ahci)) {
+            sataLog("[sata] Could not confirm AHCI shutdown before reboot\n");
+        }
     }
 
     // Keep the workers stopped until the next reset handler takes over.

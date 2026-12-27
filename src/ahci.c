@@ -11,6 +11,7 @@
 #define __NOLIBBASE__
 #include <proto/exec.h>
 #include <proto/pcie.h>
+#include <proto/timer.h>
 
 static ULONG readRegister(struct AhciController* controller, UBYTE* registers, ULONG offset)
 {
@@ -85,7 +86,45 @@ static ULONG interruptServer(ULONG irq asm("d0"), struct AhciController* control
     return 1;
 }
 
-static BOOL stopPort(struct AhciPort* port)
+static BOOL waitForStop(struct AhciPort* port, ULONG mask, BOOL resetting)
+{
+    struct AhciController* controller = port->controller;
+
+    if (!resetting) {
+        return waitRegister(controller, port->registers, PORT_CMD, mask, 0, 500);
+    }
+
+    // ColdReboot may have interrupted a worker using its timer request.
+    // ReadEClock is synchronous and does not submit or wait for that request.
+    struct Device* TimerBase = controller->timer_request->tr_node.io_Device;
+    struct EClockVal start, now;
+    ULONG frequency = ReadEClock(&start);
+    ULONG previous = start.ev_lo;
+    unsigned stalled = 0;
+
+    for (;;) {
+        ULONG command = readRegister(controller, port->registers, PORT_CMD);
+
+        if (!(command & mask)) {
+            return TRUE;
+        }
+
+        if (command == UINT32_MAX || !frequency || ReadEClock(&now) != frequency ||
+            now.ev_lo - start.ev_lo >= frequency / 2) {
+            return FALSE;
+        }
+
+        // A stopped clock must not leave the reboot path spinning forever.
+        if (now.ev_lo != previous) {
+            previous = now.ev_lo;
+            stalled = 0;
+        } else if (++stalled == 1024) {
+            return FALSE;
+        }
+    }
+}
+
+static BOOL stopPort(struct AhciPort* port, BOOL resetting)
 {
     struct AhciController* controller = port->controller;
     ULONG command = readRegister(controller, port->registers, PORT_CMD);
@@ -99,19 +138,19 @@ static BOOL stopPort(struct AhciPort* port)
     // An idle engine can still access its buffers while enabled.
     writeRegister(controller, port->registers, PORT_CMD, command & ~CMD_LIST_ENABLE);
 
-    if (!waitRegister(controller, port->registers, PORT_CMD, CMD_LIST_RUNNING | CMD_LIST_ENABLE, 0, 500)) {
+    if (!waitForStop(port, CMD_LIST_RUNNING | CMD_LIST_ENABLE, resetting)) {
         return FALSE;
     }
 
     command = readRegister(controller, port->registers, PORT_CMD);
 
-    if (command == UINT32_MAX || !ahciOwnershipHeld(&controller->interrupts)) {
+    if ((command & (CMD_LIST_ENABLE | CMD_LIST_RUNNING)) || !ahciOwnershipHeld(&controller->interrupts)) {
         return FALSE;
     }
 
     writeRegister(controller, port->registers, PORT_CMD, command & ~CMD_FIS_ENABLE);
 
-    if (!waitRegister(controller, port->registers, PORT_CMD, CMD_FIS_RUNNING | CMD_FIS_ENABLE, 0, 500)) {
+    if (!waitForStop(port, CMD_FIS_RUNNING | CMD_FIS_ENABLE, resetting)) {
         return FALSE;
     }
 
@@ -125,7 +164,7 @@ BOOL closeAhciPort(struct AhciPort* port)
     struct AhciController* controller = port->controller;
     struct Library* PCIEBase = controller->pci_base;
 
-    if (!stopPort(port)) {
+    if (!stopPort(port, FALSE)) {
         return FALSE;
     }
 
@@ -196,35 +235,31 @@ static BOOL cancelMasterRequest(struct AhciController* controller)
 }
 
 // Stop an empty controller or prepare for a warm CPU reset. Keep ownership
-// and DMA allocations. The rebooting task cannot use the worker's timer.
+// and DMA allocations even when all engines have stopped.
 BOOL resetAhci(struct AhciController* controller)
 {
     if (!controller->configured) {
         return cancelMasterRequest(controller);
     }
 
-    UBYTE* registers = controller->registers;
-    writeRegister(controller, registers, HBA_GHC, readRegister(controller, registers, HBA_GHC) & ~2UL);
+    struct Library* PCIEBase = controller->pci_base;
+    UWORD command = pci_read_config_word(PCI_COMMAND, controller->board);
+    BOOL stopped = command != UINT16_MAX && (command & PCI_MEMORY) &&
+        beginAhciShutdown(&controller->interrupts, controller->implemented);
 
-    for (unsigned i = 0; i < 32; ++i) {
-        if (!(controller->implemented & (1UL << i))) {
-            continue;
-        }
-
-        UBYTE* port = controller->ports[i].registers;
-        writeRegister(controller, port, PORT_IE, 0);
-        writeRegister(controller, port, PORT_CMD, readRegister(controller, port, PORT_CMD) & ~1UL);
-
-        // Only disable FIS reception once command processing has stopped.
-        // Still attempt to disable bus mastering if a port fails to stop.
-        ULONG command = readRegister(controller, port, PORT_CMD);
-
-        if (!(command & 0x8000)) {
-            writeRegister(controller, port, PORT_CMD, command & ~0x10UL);
+    if (stopped) {
+        for (unsigned i = 0; i < 32; ++i) {
+            if ((controller->implemented & (1UL << i)) && !stopPort(&controller->ports[i], TRUE)) {
+                stopped = FALSE;
+            }
         }
     }
 
-    if (!disableBusMaster(controller)) {
+    // Always try to contain DMA, including on an engine timeout. Recheck
+    // every port after PCI readback before releasing the interrupt bindings.
+    if (!disableBusMaster(controller) || !stopped ||
+        pci_read_config_word(PCI_COMMAND, controller->board) != (command & ~PCI_MASTER) ||
+        !ahciPortsStopped(&controller->interrupts, controller->implemented)) {
         return FALSE;
     }
 
@@ -246,7 +281,7 @@ BOOL closeAhci(struct AhciController* controller)
         // Keep ownership and all DMA allocations if any engine cannot stop.
         // Releasing live DMA memory would allow later device writes into Exec.
         for (unsigned i = 0; i < 32; ++i) {
-            if ((controller->implemented & (1UL << i)) && !stopPort(&controller->ports[i])) {
+            if ((controller->implemented & (1UL << i)) && !stopPort(&controller->ports[i], FALSE)) {
                 return FALSE;
             }
         }
@@ -490,7 +525,7 @@ BOOL openAhci(struct AhciController* controller, struct ExecBase* exec_base,
         }
 
         controller->implemented |= 1UL << i;
-        stopped = stopPort(port);
+        stopped = stopPort(port, FALSE);
         if (!ahciOwnershipHeld(&controller->interrupts)) {
             goto fail;
         }
@@ -592,7 +627,7 @@ BOOL openAhciPort(struct AhciPort* port)
     struct ExecBase* SysBase = controller->exec_base;
     struct Library* PCIEBase = controller->pci_base;
 
-    if (port->allocation || !stopPort(port)) {
+    if (port->allocation || !stopPort(port, FALSE)) {
         return FALSE;
     }
 
@@ -776,7 +811,7 @@ LONG commandAhci(struct AhciPort* port, enum AtaOperation operation, uint64_t lb
 
         // Never return or reuse a data buffer while DMA may still be running.
         // On a failed stop, retain the allocation and prevent all later I/O.
-        if (!stopPort(port)) {
+        if (!stopPort(port, FALSE)) {
             return TDERR_NotSpecified;
         }
     }

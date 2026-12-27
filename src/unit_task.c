@@ -108,7 +108,7 @@ void controllerTask(void)
         // A failed DMA allocation can leave an initialized HBA without a
         // usable disk. Stop it only after checking every port on this HBA.
         if (!online && !resetAhci(&controller->ahci)) {
-            sataLog("[sata] Could not confirm bus mastering disabled\n");
+            sataLog("[sata] Could not confirm AHCI shutdown\n");
         }
     } else {
         sataLog("[sata] Controller unavailable: ");

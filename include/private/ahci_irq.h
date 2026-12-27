@@ -23,6 +23,9 @@ int ahciPortIdle(const struct AhciInterrupts* registers, unsigned number);
 // engine. Return their mask with interrupt delivery disabled, or zero on failure.
 uint32_t prepareAhciPorts(const struct AhciInterrupts* registers, uint32_t bar_bytes);
 
+// Mask delivery on a configured controller before stopping its engines.
+int beginAhciShutdown(const struct AhciInterrupts* registers, uint32_t implemented);
+
 // Recheck the previously validated set of ports immediately before
 // requesting bus mastering. The caller has stopped all their engines.
 int ahciPortsStopped(const struct AhciInterrupts* registers, uint32_t implemented);

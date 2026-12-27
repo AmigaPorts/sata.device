@@ -79,6 +79,23 @@ uint32_t prepareAhciPorts(const struct AhciInterrupts* registers, uint32_t bar_b
     return ports;
 }
 
+int beginAhciShutdown(const struct AhciInterrupts* registers, uint32_t implemented)
+{
+    uint32_t control = registers->read(registers->context, HBA_GHC);
+
+    if (!implemented || (control & (HBA_AHCI | HBA_RESET)) != HBA_AHCI ||
+        !sameHandoff(registers, implemented, control)) {
+        return 0;
+    }
+
+    if (control & HBA_INTERRUPTS) {
+        registers->write(registers->context, HBA_GHC, control & ~HBA_INTERRUPTS);
+        return sameHandoff(registers, implemented, HBA_AHCI);
+    }
+
+    return 1;
+}
+
 int ahciPortsStopped(const struct AhciInterrupts* registers, uint32_t implemented)
 {
     const uint32_t engines = CMD_LIST_ENABLE | CMD_LIST_RUNNING | CMD_FIS_ENABLE | CMD_FIS_RUNNING;
