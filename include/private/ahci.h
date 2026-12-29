@@ -41,8 +41,11 @@ struct AhciController {
 
 // A controller is owned by one device worker task. Commands sleep on real
 // completion interrupts or timer.device deadlines; there is no polling I/O loop.
-BOOL openAhci(struct AhciController* controller, struct ExecBase* exec_base,
+// Prepare retains the PCI claim with engines and bus mastering off. The
+// same worker must then start or close the controller.
+BOOL prepareAhci(struct AhciController* controller, struct ExecBase* exec_base,
     struct Library* pci_base, struct pci_dev* board);
+BOOL startAhci(struct AhciController* controller);
 BOOL closeAhci(struct AhciController* controller);
 BOOL openAhciPort(struct AhciPort* port);
 BOOL closeAhciPort(struct AhciPort* port);

@@ -361,7 +361,7 @@ BOOL closeAhci(struct AhciController* controller)
     return TRUE;
 }
 
-BOOL openAhci(struct AhciController* controller, struct ExecBase* exec_base,
+BOOL prepareAhci(struct AhciController* controller, struct ExecBase* exec_base,
     struct Library* pci_base, struct pci_dev* board)
 {
     struct ExecBase* SysBase = exec_base;
@@ -556,6 +556,38 @@ BOOL openAhci(struct AhciController* controller, struct ExecBase* exec_base,
     // If handoff changes during interrupt setup, unwind the PCI bindings
     // without stopping a newly active engine or clearing its interrupts.
     controller->configured = FALSE;
+    controller->error = "AHCI port handoff";
+
+    if (!ahciPortsStopped(&controller->interrupts, implemented)) {
+        goto fail;
+    }
+
+    controller->error = NULL;
+    return TRUE;
+fail:
+    closeAhci(controller);
+
+    return FALSE;
+}
+
+BOOL startAhci(struct AhciController* controller)
+{
+    struct Library* PCIEBase = controller->pci_base;
+    struct pci_dev* board = controller->board;
+    ULONG implemented = controller->implemented;
+
+    // Other controllers may have taken time to stop. Check PCI decode
+    // before touching the HBA and reject a restart before allocating IRQs.
+    controller->error = "PCI bus master handoff";
+    if (pci_read_config_word(PCI_COMMAND, board) != (controller->saved_command | PCI_MEMORY)) {
+        goto fail;
+    }
+
+    controller->error = "AHCI port handoff";
+    if (!ahciPortsStopped(&controller->interrupts, implemented)) {
+        goto fail;
+    }
+
     controller->error = "PCI interrupt allocation";
 
     if (AllocIntVectors(board, 1, 1, PCI_IRQ_MSI | PCI_IRQ_INTX) != 1) {

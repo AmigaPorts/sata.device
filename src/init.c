@@ -132,6 +132,19 @@ APTR deviceInit(ULONG seglist asm("a0"), struct ExecBase* SysBase asm("a6"))
         Wait(controller->ready_signal);
     }
 
+    // Finish firmware handoff on every controller before starting DMA on
+    // the first one. Resume successful workers in PCI discovery order so
+    // disk unit numbers and partition registration stay deterministic.
+    for (struct Node* node = base->controllers.lh_Head; node->ln_Succ; node = node->ln_Succ) {
+        struct SataController* controller = (void*)node;
+
+        if (controller->start_signal) {
+            SetSignal(0, controller->ready_signal);
+            Signal(&controller->task, controller->start_signal);
+            Wait(controller->ready_signal);
+        }
+    }
+
     FreeSignal(signal);
 
     if (base->controllers.lh_Head->ln_Succ) {

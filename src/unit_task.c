@@ -65,7 +65,20 @@ void controllerTask(void)
 
     sataLog("\n");
 
-    if (controller->queue && openAhci(&controller->ahci, SysBase, controller->base->pci_base, controller->board)) {
+    BOOL prepared = controller->queue &&
+        prepareAhci(&controller->ahci, SysBase, PCIEBase, controller->board);
+
+    if (prepared) {
+        // The completion signal is private to this worker. No interrupt
+        // server is installed until the initializer lets this task start.
+        controller->start_signal = 1UL << controller->ahci.signal;
+        SetSignal(0, controller->start_signal);
+        Signal(controller->caller, controller->ready_signal);
+        Wait(controller->start_signal);
+        controller->start_signal = 0;
+    }
+
+    if (prepared && startAhci(&controller->ahci)) {
         BOOL online = FALSE;
 
         for (unsigned i = 0; i < 32; ++i) {

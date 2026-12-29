@@ -29,7 +29,7 @@ struct SataController {
     struct IOStdReq* active;
     BOOL abort;
     struct Task* caller;
-    ULONG ready_signal;
+    ULONG ready_signal, start_signal;
     struct SataUnit units[32];
 };
 
