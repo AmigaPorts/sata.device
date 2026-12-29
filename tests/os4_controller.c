@@ -17,6 +17,7 @@ enum {
     NO_FAULT, NO_PORT, NO_REQUEST, OPEN_ERROR, NO_TIMER, BUSY, NO_REGION, BIOS_TIMEOUT,
     NO_MASTER, BAD_DMA, STUCK, RESTORE_ERROR, RELEASE_ERROR, IGNORE_DISABLE, RESTART_FIS,
     LATE_COMMAND, LATE_TAG, LOST_OWNERSHIP, BIOS_RETURN, BIOS_DURING_STOP,
+    EARLIER_COMMAND, EARLIER_TAG, EARLIER_FIS, PORTS_CHANGED,
     SHORT_MAP, MAP_CHANGE, RESET_DURING_SCAN, BIOS_ON_DISABLE,
     MASTER_BIOS, MASTER_BUSY, MASTER_LOST, MASTER_COMMAND, MASTER_TAG, MASTER_RESTART, MASTER_STUCK,
     MASTER_MAP_CHANGE, MASTER_RESET
@@ -249,6 +250,7 @@ static void writeWord(struct PCIEIFace* self, UBYTE reg, UWORD value, struct pci
     (void)self;
     CHECK(dev == &board && reg == 4 && mapped && !depth && !(value & 4));
     if (command & PCI_MASTER) {
+        CHECK(fault < EARLIER_COMMAND || fault > PORTS_CHANGED);
         if (fault == MASTER_RESTART) {
             CHECK(port[PORT_CMD / 4] == CMD_FIS_ENABLE);
         } else {
@@ -340,10 +342,26 @@ static void writeLong(struct PCIEIFace* self, ULONG value, APTR address)
     CHECK(fault < MASTER_BIOS || !(command & PCI_MASTER));
     ULONG old = readLong(self, address);
     ULONG offset = (ULONG)address - (ULONG)registers;
+    if (fault >= EARLIER_COMMAND && fault <= PORTS_CHANGED) {
+        CHECK(offset != HBA_IS);
+    }
+
     if (offset == HBA_BOHC) {
         CHECK((value & 2) && !(value & 8));
     } else {
         CHECK(!(registers[HBA_BOHC / 4] & 0x11));
+    }
+
+    if (offset == 0x200 + PORT_CMD && !(value & CMD_FIS_ENABLE)) {
+        if (fault == EARLIER_COMMAND) {
+            registers[(0x100 + PORT_CI) / 4] = 1;
+        } else if (fault == EARLIER_TAG) {
+            registers[(0x100 + PORT_SACT) / 4] = 1;
+        } else if (fault == EARLIER_FIS) {
+            registers[(0x100 + PORT_CMD) / 4] = CMD_FIS_ENABLE;
+        } else if (fault == PORTS_CHANGED) {
+            registers[HBA_PI / 4] = 4;
+        }
     }
 
     if (fault == LATE_COMMAND || fault == LATE_TAG) {
@@ -556,6 +574,18 @@ int main(void)
         CHECK(port[active / 4] == 1 && port[PORT_CMD / 4] == (CMD_LIST_ENABLE | CMD_FIS_ENABLE));
         CHECK(command == expected_command && master == 1 && !mapped && !board.owner);
         port[active / 4] = 0;
+    }
+
+    // Port 0 or the implemented mask changes while port 2 is stopping.
+    // No PCI command write is safe until the entire scan is stable.
+    for (fault = EARLIER_COMMAND; fault <= PORTS_CHANGED; ++fault) {
+        port[PORT_CMD / 4] = CMD_LIST_ENABLE | CMD_FIS_ENABLE;
+        CHECK(!openPolledAhciController(&controller, &exec, &pci, &board));
+        CHECK(command == expected_command && master == 1 && !mapped && !board.owner);
+        registers[(0x100 + PORT_CI) / 4] = 0;
+        registers[(0x100 + PORT_SACT) / 4] = 0;
+        registers[(0x100 + PORT_CMD) / 4] = 0;
+        registers[HBA_PI / 4] = 5;
     }
 
     expected_command = PCI_MEMORY;

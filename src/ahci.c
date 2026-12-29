@@ -502,8 +502,6 @@ BOOL openAhci(struct AhciController* controller, struct ExecBase* exec_base,
         goto fail;
     }
 
-    BOOL stopped = TRUE;
-
     controller->capabilities = readRegister(controller, controller->registers, HBA_CAP);
     controller->error = "port engine stop";
 
@@ -524,27 +522,23 @@ BOOL openAhci(struct AhciController* controller, struct ExecBase* exec_base,
             goto fail;
         }
 
-        controller->implemented |= 1UL << i;
-        stopped = stopPort(port, FALSE);
-        if (!ahciOwnershipHeld(&controller->interrupts)) {
+        if (!stopPort(port, FALSE) || !ahciOwnershipHeld(&controller->interrupts)) {
             goto fail;
-        }
-
-        if (!stopped) {
-            break;
         }
 
         writeRegister(controller, port->registers, PORT_IS, ~0UL);
     }
 
-    // Once we have taken over the engines, teardown must stop them and
-    // leave mastering off. This includes retrying a failed engine stop.
-    controller->saved_command &= ~PCI_MASTER;
-    controller->configured = TRUE;
-
-    if (!stopped) {
+    // A previous port can restart while a later engine stops. Until the
+    // whole handoff succeeds, cleanup must leave inherited DMA alone.
+    controller->error = "AHCI port handoff";
+    if (!ahciPortsStopped(&controller->interrupts, implemented)) {
         goto fail;
     }
+
+    controller->implemented = implemented;
+    controller->saved_command &= ~PCI_MASTER;
+    controller->configured = TRUE;
 
     writeRegister(controller, controller->registers, HBA_IS, implemented);
 

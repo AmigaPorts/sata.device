@@ -170,6 +170,12 @@ static int preparePorts(struct AhciPolledController* controller)
         writeRegister(controller, ahciPortOffset(i) + PORT_IS, UINT32_MAX);
     }
 
+    // An earlier port may have restarted while a later engine stopped.
+    // Preserve the inherited PCI command if the handoff is incomplete.
+    if (!ahciPortsStopped(&controller->io, ports)) {
+        return 0;
+    }
+
     writeRegister(controller, HBA_IS, ports);
     controller->implemented = ports;
 
