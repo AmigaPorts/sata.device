@@ -12,14 +12,14 @@ if(NOT TARGET pcie)
     CPMGetPackage(pcie.library)
 endif()
 
+set(transport_sources src/ata.c src/ahci_dma.c src/ahci_irq.c)
+set(media_sources src/optical.c src/io.c src/scsi.c)
+set(partition_sources src/partition.c src/rdb_reader.c)
+
 if(AMIGAOS4)
     add_library(sata_media STATIC
-        src/ata.c
-        src/ahci_dma.c
-        src/ahci_irq.c
-        src/optical.c
-        src/io.c
-        src/scsi.c
+        ${transport_sources}
+        ${media_sources}
         src/memory.c
         src/os4/transfer.c
         src/os4/controller.c
@@ -27,8 +27,7 @@ if(AMIGAOS4)
         src/os4/device.c
         src/os4/port.c
         src/os4/volume.c
-        src/partition.c
-        src/rdb_reader.c
+        ${partition_sources}
     )
     target_include_directories(sata_media PRIVATE include/private)
     target_link_libraries(sata_media PRIVATE pcie gcc)
@@ -46,10 +45,8 @@ endif()
 
 # Pull in the freestanding memory routines only when GCC emits calls to them.
 add_library(sata_transport STATIC
-    src/ata.c
+    ${transport_sources}
     src/ahci.c
-    src/ahci_dma.c
-    src/ahci_irq.c
     src/memory.c
 )
 
@@ -62,14 +59,11 @@ add_executable(sata.device
     src/main.c
     src/init.c
     src/beginio.c
-    src/optical.c
-    src/io.c
-    src/scsi.c
+    ${media_sources}
     src/unit_task.c
-    src/partition.c
+    ${partition_sources}
     src/container.c
     src/rdb.c
-    src/rdb_reader.c
     src/hunk.c
     src/end.c
 )
