@@ -201,7 +201,7 @@ static LONG packet(void* context, const UBYTE* cdb, UBYTE* data, ULONG length, U
 
     // Packet replies such as INQUIRY may be shorter than the allocation.
     // DMA always uses an even length and never targets the caller's buffer.
-    if (length > CD_SECTOR || !ready(port) || !beginAhciPacket(transfer, cdb, (length + 1) & ~1U)) {
+    if (length > AHCI_PACKET_BYTES || !ready(port) || !beginAhciPacket(transfer, cdb, (length + 1) & ~1U)) {
         return TDERR_NotSpecified;
     }
 
@@ -338,6 +338,7 @@ int startPolledAhciPort(struct AhciPolledPort* port, struct ExecIFace* exec, str
         }
         port->media.packet = packet;
         port->media.context = port;
+        port->media.read_limit = AHCI_PACKET_BYTES / CD_SECTOR;
         return 1;
     }
 

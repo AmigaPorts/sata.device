@@ -15,6 +15,8 @@ struct OpticalDrive {
     void* context;
     LONG (*packet)(void* context, const UBYTE* command, UBYTE* data, ULONG length, ULONG* actual);
     LONG (*identify)(void* context, UBYTE data[512]);
+    // Maximum sectors per READ(10). Zero keeps single-sector transfers.
+    UBYTE read_limit;
 };
 
 void performOpticalIO(struct OpticalDrive* drive, struct IOStdReq* request);

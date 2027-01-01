@@ -40,8 +40,8 @@ static void finishCommand(void)
     if (complete) {
         port[PORT_CI / 4] = 0;
         if (memory[AHCI_TABLE_OFFSET + 2] == 0xa0) {
-            memory[4] = short_read ? 4 : 8;
-            memory[5] = 0;
+            memory[4] = short_read ? 4 : memory[AHCI_TABLE_OFFSET + 5];
+            memory[5] = short_read ? 0 : memory[AHCI_TABLE_OFFSET + 6];
         } else {
             memory[5] = short_read ? 1 : 2;
         }
@@ -304,6 +304,18 @@ int main(void)
     CHECK(!disk.media.packet(&disk, inquiry, reply, sizeof(reply), &bytes));
     CHECK(bytes == sizeof(reply) && reply[0] == 5 && depth == 1);
     CHECK(memory[AHCI_TABLE_OFFSET + 64] == 0x12);
+
+    static UBYTE sectors[31 * CD_SECTOR];
+    UBYTE read_cd[12] = {0x28, 0, 0, 0, 0, 16, 0, 0, 31};
+    CHECK(disk.media.read_limit == 31);
+    memory[AHCI_DATA_OFFSET + sizeof(sectors) - 1] = 0x42;
+    CHECK(!disk.media.packet(&disk, read_cd, sectors, sizeof(sectors), &bytes));
+    CHECK(bytes == sizeof(sectors) && sectors[sizeof(sectors) - 1] == 0x42 && depth == 1);
+    CHECK(memory[AHCI_TABLE_OFFSET + 72] == 31 && memory[AHCI_TABLE_OFFSET + 6] == 0xf8);
+    CHECK(memory[AHCI_TABLE_OFFSET + 140] == 0xff && memory[AHCI_TABLE_OFFSET + 141] == 0xf7);
+    CHECK(disk.media.packet(&disk, read_cd, sectors, AHCI_BUFFER_BYTES, &bytes) != 0);
+    CHECK(!bytes && depth == 1);
+
     short_read = 1;
     CHECK(!disk.media.packet(&disk, inquiry, reply, sizeof(reply), &bytes));
     CHECK(bytes == 4 && depth == 1);

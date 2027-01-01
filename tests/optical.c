@@ -82,13 +82,16 @@ static LONG packet(void* context, const UBYTE* command, UBYTE* data, ULONG lengt
         return 0;
     }
 
-    if (command[0] != 0x28 || command[7] || command[8] != 1 || length != CD_SECTOR) {
+    if (command[0] != 0x28 || command[7] || !command[8] || length != command[8] * CD_SECTOR ||
+        command[8] > (drive->read_limit ? drive->read_limit : 1)) {
         return HFERR_Phase;
     }
 
     last_block = (ULONG)command[2] << 24 | (ULONG)command[3] << 16 | (ULONG)command[4] << 8 | command[5];
     *actual = short_read ? length - 1 : length;
-    data[0] = last_block;
+    for (unsigned i = 0; i < command[8]; ++i) {
+        data[i * CD_SECTOR] = last_block + i;
+    }
     if (abort_after_read) {
         *drive->abort = TRUE;
     }
@@ -190,5 +193,41 @@ int main(void)
     partial_inquiry = TRUE;
     performOpticalIO(&drive, &io);
     CHECK(io.io_Error == HFERR_BadStatus && scsi.scsi_Actual == 1 && packets == 8 && identifies == 4);
+
+    // Two full packets and a tail. Never read beyond the caller's request.
+    static UBYTE sectors[63 * CD_SECTOR];
+    drive.read_limit = 31;
+    short_read = FALSE;
+    packets = 0;
+    io.io_Command = CMD_READ;
+    io.io_Data = sectors;
+    io.io_Offset = 250 * CD_SECTOR;
+    io.io_Length = sizeof(sectors);
+    performOpticalIO(&drive, &io);
+    CHECK(!io.io_Error && io.io_Actual == sizeof(sectors) && packets == 3 && last_block == 312);
+    for (unsigned i = 0; i < 63; ++i) {
+        CHECK(sectors[i * CD_SECTOR] == (UBYTE)(250 + i));
+    }
+
+    abort_after_read = TRUE;
+    performOpticalIO(&drive, &io);
+    CHECK(io.io_Error == IOERR_ABORTED && io.io_Actual == 31 * CD_SECTOR && packets == 4);
+    abort_after_read = FALSE;
+    abort = FALSE;
+    short_read = TRUE;
+    performOpticalIO(&drive, &io);
+    CHECK(io.io_Error == TDERR_TooFewSecs && io.io_Actual == 30 * CD_SECTOR && packets == 5);
+    short_read = FALSE;
+
+    UBYTE read12[12] = {0xa8, 0, 0, 0, 0, 7, 0, 0, 0, 32};
+    scsi.scsi_Command = read12;
+    scsi.scsi_CmdLength = sizeof(read12);
+    scsi.scsi_Data = (UWORD*)sectors;
+    scsi.scsi_Length = sizeof(sectors);
+    io.io_Command = HD_SCSICMD;
+    io.io_Length = sizeof(scsi);
+    io.io_Data = &scsi;
+    performOpticalIO(&drive, &io);
+    CHECK(!io.io_Error && scsi.scsi_Actual == 32 * CD_SECTOR && packets == 7 && last_block == 38);
     return 0;
 }

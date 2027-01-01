@@ -56,20 +56,31 @@ static LONG readBlocks(struct OpticalDrive* base, ULONG lba, ULONG blocks, UBYTE
         return TDERR_SeekError;
     }
 
-    while (blocks--) {
+    ULONG limit = base->read_limit ? base->read_limit : 1;
+    while (blocks) {
         if (*base->abort) {
             return IOERR_ABORTED;
         }
 
-        UBYTE command[12] = {0x28, 0, lba >> 24, lba >> 16, lba >> 8, lba, 0, 0, 1};
+        ULONG count = blocks < limit ? blocks : limit;
+        ULONG length = count * CD_SECTOR;
+        UBYTE command[12] = {0x28, 0, lba >> 24, lba >> 16, lba >> 8, lba, 0, 0, count};
         ULONG bytes;
-        LONG error = base->packet(base->context, command, data + *actual, CD_SECTOR, &bytes);
-        if (error || bytes != CD_SECTOR) {
-            return error ? error : TDERR_TooFewSecs;
+        LONG error = base->packet(base->context, command, data + *actual, length, &bytes);
+        if (error) {
+            return error;
+        }
+
+        if (bytes != length) {
+            if (bytes < length) {
+                *actual += bytes & ~(CD_SECTOR - 1);
+            }
+            return TDERR_TooFewSecs;
         }
 
         *actual += bytes;
-        ++lba;
+        lba += count;
+        blocks -= count;
     }
     return 0;
 }

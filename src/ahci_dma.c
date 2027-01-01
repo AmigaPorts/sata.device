@@ -49,7 +49,7 @@ int prepareAhciPacket(struct AhciDma* dma, const uint8_t* cdb, uint32_t bytes)
         return bytes == 512 && prepareAhciDma(dma, fis, 0, bytes);
     }
 
-    if (bytes > 0xfffe || (bytes & 1)) {
+    if (bytes > AHCI_PACKET_BYTES || (bytes & 1)) {
         return 0;
     }
 

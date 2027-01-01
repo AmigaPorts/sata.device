@@ -745,6 +745,7 @@ BOOL openAhciPort(struct AhciPort* port)
         }
         port->media.context = port;
         port->media.packet = packet;
+        port->media.read_limit = AHCI_PACKET_BYTES / CD_SECTOR;
         return TRUE;
     }
 
@@ -912,7 +913,7 @@ static LONG packet(void* context, const UBYTE* cdb, UBYTE* data, ULONG length, U
     *actual = 0;
     ULONG bytes = (length + 1) & ~1UL;
 
-    if (!port->running || port->failed || length > CD_SECTOR || FindTask(NULL) != controller->task ||
+    if (!port->running || port->failed || length > AHCI_PACKET_BYTES || FindTask(NULL) != controller->task ||
         readRegister(controller, port->registers, PORT_CI) || readRegister(controller, port->registers, PORT_SACT) ||
         !prepareAhciPacket(&port->dma, cdb, bytes)) {
         return TDERR_NotSpecified;

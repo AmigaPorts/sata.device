@@ -5,6 +5,8 @@
 
 #define AHCI_BUFFER_BYTES 65536UL
 #define AHCI_ALLOCATION_BYTES (AHCI_BUFFER_BYTES + 4096UL)
+// The PACKET byte count must fit the two FIS bytes and be even.
+#define AHCI_PACKET_BYTES 0xfffeUL
 
 enum {
     AHCI_FIS_OFFSET = 1024,
