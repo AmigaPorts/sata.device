@@ -25,3 +25,8 @@ struct AhciDma {
 int initAhciDma(struct AhciDma* dma, uint8_t* memory, uint32_t size, uint32_t first, uint32_t last);
 int prepareAhciDma(struct AhciDma* dma, const uint8_t fis[20], int write, uint32_t bytes);
 uint32_t ahciTransferred(const struct AhciDma* dma);
+
+// A null CDB selects IDENTIFY PACKET DEVICE. Otherwise issue a read-only
+// 12-byte ATAPI packet with an even-sized DMA buffer.
+int prepareAhciPacket(struct AhciDma* dma, const uint8_t* cdb, uint32_t bytes);
+int identifyAhciOptical(const uint8_t data[512]);

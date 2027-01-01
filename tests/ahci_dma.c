@@ -48,5 +48,30 @@ int main(void)
     CHECK(buildAtaFis(fis, ATA_FLUSH, &disk, 0, 0));
     CHECK(prepareAhciDma(&dma, fis, 0, 0));
     CHECK(!dma.command_list[2] && dma.command_table[2] == 0xea);
+    uint8_t cdb[12] = {0x28, 0, 0, 0, 0, 16, 0, 0, 1};
+    CHECK(!prepareAhciPacket(&dma, NULL, 0));
+    CHECK(prepareAhciPacket(&dma, NULL, 512));
+    CHECK(dma.command_list[0] == 5 && dma.command_table[2] == 0xa1);
+    CHECK(!prepareAhciPacket(&dma, cdb, 65536));
+    CHECK(!prepareAhciPacket(&dma, cdb, 3));
+    CHECK(prepareAhciPacket(&dma, cdb, 2048));
+    CHECK(dma.command_list[0] == 0x25 && dma.command_list[2] == 1);
+    CHECK(dma.command_table[2] == 0xa0 && dma.command_table[3] == 1);
+    CHECK(!dma.command_table[5] && dma.command_table[6] == 8);
+    CHECK(dma.command_table[64] == 0x28 && dma.command_table[69] == 16 && dma.command_table[72] == 1);
+    CHECK(dma.command_table[140] == 0xff && dma.command_table[141] == 7);
+    cdb[0] = 0;
+    CHECK(prepareAhciPacket(&dma, cdb, 0));
+    CHECK(!dma.command_list[2] && !dma.command_table[3]);
+
+    uint8_t identify[512] = {0x80, 0x85};
+    CHECK(!identifyAhciOptical(identify));
+    identify[99] = 1;
+    CHECK(identifyAhciOptical(identify));
+    identify[510] = 0xa5;
+    CHECK(!identifyAhciOptical(identify));
+    identify[510] = 0;
+    identify[1] = 0x80;
+    CHECK(!identifyAhciOptical(identify));
     return 0;
 }

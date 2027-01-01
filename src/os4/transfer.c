@@ -38,6 +38,40 @@ int endAhciReception(struct AhciTransfer* transfer)
     return 1;
 }
 
+static int startTransfer(struct AhciTransfer* transfer, int write, uint32_t bytes)
+{
+    struct AhciDma* dma = transfer->dma;
+    struct ExecIFace* exec = transfer->exec;
+
+    // pcie.library already translates the pinned contiguous allocation to
+    // bus addresses. Exec manages cache ownership for each accessed range.
+    if (!exec->StartDMA(dma->command_table, AHCI_TABLE_BYTES, DMAF_ReadFromRAM)) {
+        return 0;
+    }
+
+    if (!exec->StartDMA(dma->command_list, HEADER_BYTES, 0)) {
+        exec->EndDMA(dma->command_table, AHCI_TABLE_BYTES, DMAF_NoModify);
+        return 0;
+    }
+
+    if (bytes && !exec->StartDMA(dma->buffer, bytes, write ? DMAF_ReadFromRAM : 0)) {
+        exec->EndDMA(dma->command_list, HEADER_BYTES, DMAF_NoModify);
+        exec->EndDMA(dma->command_table, AHCI_TABLE_BYTES, DMAF_NoModify);
+        return 0;
+    }
+
+    transfer->bytes = bytes;
+    transfer->write = write;
+    transfer->active = 1;
+    return 1;
+}
+
+int beginAhciPacket(struct AhciTransfer* transfer, const uint8_t* packet, uint32_t bytes)
+{
+    return transfer && transfer->dma && !transfer->active &&
+        prepareAhciPacket(transfer->dma, packet, bytes) && startTransfer(transfer, 0, bytes);
+}
+
 int beginAhciTransfer(struct AhciTransfer* transfer, const struct AtaIdentity* disk,
     enum AtaOperation operation, uint64_t lba, uint32_t sectors)
 {
@@ -58,32 +92,8 @@ int beginAhciTransfer(struct AhciTransfer* transfer, const struct AtaIdentity* d
         bytes = sectors * disk->sector_bytes;
     }
 
-    struct AhciDma* dma = transfer->dma;
-    struct ExecIFace* exec = transfer->exec;
     int write = operation == ATA_WRITE;
-
-    // pcie.library already translates the pinned contiguous allocation to
-    // bus addresses. Exec manages cache ownership for each accessed range.
-    if (!prepareAhciDma(dma, fis, write, bytes) ||
-        !exec->StartDMA(dma->command_table, AHCI_TABLE_BYTES, DMAF_ReadFromRAM)) {
-        return 0;
-    }
-
-    if (!exec->StartDMA(dma->command_list, HEADER_BYTES, 0)) {
-        exec->EndDMA(dma->command_table, AHCI_TABLE_BYTES, DMAF_NoModify);
-        return 0;
-    }
-
-    if (bytes && !exec->StartDMA(dma->buffer, bytes, write ? DMAF_ReadFromRAM : 0)) {
-        exec->EndDMA(dma->command_list, HEADER_BYTES, DMAF_NoModify);
-        exec->EndDMA(dma->command_table, AHCI_TABLE_BYTES, DMAF_NoModify);
-        return 0;
-    }
-
-    transfer->bytes = bytes;
-    transfer->write = write;
-    transfer->active = 1;
-    return 1;
+    return prepareAhciDma(transfer->dma, fis, write, bytes) && startTransfer(transfer, write, bytes);
 }
 
 int endAhciTransfer(struct AhciTransfer* transfer, int succeeded)

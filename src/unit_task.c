@@ -48,6 +48,7 @@ void controllerTask(void)
     controller->queue = CreateMsgPort();
 
     struct Library* PCIEBase = controller->base->pci_base;
+
     ULONG bus = 0, slot = 0, function = 0;
     struct TagItem attributes[] = {
         {PRM_BusNumber, (ULONG)&bus}, {PRM_SlotNumber, (ULONG)&slot},
@@ -107,6 +108,12 @@ void controllerTask(void)
             sataLog(" port ");
             sataHex(i);
             sataLog(": ");
+            if (port->media.packet) {
+                port->media.abort = &controller->abort;
+                sataLog("ATAPI optical drive\n");
+                continue;
+            }
+
             sataLog(port->identity.model);
             sataLog(" sectors ");
             sataHex(port->identity.sectors >> 32);

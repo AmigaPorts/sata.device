@@ -5,6 +5,7 @@
 
 #include <exec/memory.h>
 #include <devices/trackdisk.h>
+#include <devices/scsidisk.h>
 #include <libraries/pcitags.h>
 #include <libraries/pci_constants.h>
 
@@ -647,6 +648,8 @@ fail:
     return FALSE;
 }
 
+static LONG packet(void* context, const UBYTE* cdb, UBYTE* data, ULONG length, ULONG* actual);
+
 BOOL openAhciPort(struct AhciPort* port)
 {
     struct AhciController* controller = port->controller;
@@ -674,7 +677,8 @@ BOOL openAhciPort(struct AhciPort* port)
         return FALSE;
     }
 
-    if (readRegister(controller, port->registers, PORT_SIG) != 0x00000101) {
+    ULONG signature = readRegister(controller, port->registers, PORT_SIG);
+    if (signature != SIGNATURE_ATA && signature != SIGNATURE_ATAPI) {
         return FALSE;
     }
 
@@ -723,9 +727,26 @@ BOOL openAhciPort(struct AhciPort* port)
     writeRegister(controller, port->registers, PORT_IS, ~0UL);
     writeRegister(controller, controller->registers, HBA_IS, 1UL << port->number);
     writeRegister(controller, port->registers, PORT_IE, PORT_INTERRUPTS);
+    command &= ~CMD_ATAPI;
+    if (signature == SIGNATURE_ATAPI) {
+        command |= CMD_ATAPI;
+    }
     writeRegister(controller, port->registers, PORT_CMD, command | 0x10);
     writeRegister(controller, port->registers, PORT_CMD, command | 0x11);
     port->running = TRUE;
+
+    port->media = (struct OpticalDrive){0};
+    if (signature == SIGNATURE_ATAPI) {
+        UBYTE identify[512];
+        ULONG actual;
+        if (packet(port, NULL, identify, sizeof(identify), &actual) || actual != sizeof(identify) ||
+            !identifyAhciOptical(identify)) {
+            goto fail;
+        }
+        port->media.context = port;
+        port->media.packet = packet;
+        return TRUE;
+    }
 
     if (commandAhci(port, ATA_IDENTIFY, 0, 0) || !identifyAta(port->dma.buffer, &port->identity) ||
         port->identity.sector_bytes > AHCI_BUFFER_BYTES) {
@@ -739,37 +760,12 @@ fail:
     return FALSE;
 }
 
-LONG commandAhci(struct AhciPort* port, enum AtaOperation operation, uint64_t lba, ULONG sectors)
+static LONG submit(struct AhciPort* port, ULONG bytes, BOOL write, BOOL flush, BOOL optical)
 {
     struct AhciController* controller = port->controller;
     struct ExecBase* SysBase = controller->exec_base;
-    ULONG bytes = operation == ATA_IDENTIFY ? 512 :
-        (operation == ATA_FLUSH ? 0 : sectors * port->identity.sector_bytes);
-
-    if (!port->running || port->failed || FindTask(NULL) != controller->task ||
-        (operation != ATA_IDENTIFY && operation != ATA_FLUSH &&
-            (!port->identity.sector_bytes || sectors > AHCI_BUFFER_BYTES / port->identity.sector_bytes)) ||
-        bytes > AHCI_BUFFER_BYTES) {
-        return TDERR_NotSpecified;
-    }
-
-    uint8_t fis[20];
-
-    if (!buildAtaFis(fis, operation, &port->identity, lba, sectors)) {
-        return TDERR_SeekError;
-    }
-
-    if (readRegister(controller, port->registers, PORT_CI) ||
-        readRegister(controller, port->registers, PORT_SACT)) {
-        return TDERR_DriveInUse;
-    }
-
-    if (!prepareAhciDma(&port->dma, fis, operation == ATA_WRITE, bytes)) {
-        return TDERR_NotSpecified;
-    }
-
     ULONG data_length = bytes, header_length = 32, table_length = AHCI_TABLE_BYTES;
-    ULONG cache_flags = operation == ATA_WRITE ? DMA_ReadFromRAM : 0;
+    ULONG cache_flags = write ? DMA_ReadFromRAM : 0;
 
     if (bytes) {
         CachePreDMA(port->dma.buffer, &data_length, cache_flags);
@@ -793,7 +789,7 @@ LONG commandAhci(struct AhciPort* port, enum AtaOperation operation, uint64_t lb
     volatile uint32_t* pending = &controller->interrupts.pending[port->number];
 
     timer->tr_node.io_Command = TR_ADDREQUEST;
-    timer->tr_time.tv_secs = operation == ATA_FLUSH ? 120 : 30;
+    timer->tr_time.tv_secs = flush ? 120 : 30;
     timer->tr_time.tv_micro = 0;
 
     Disable();
@@ -832,6 +828,8 @@ LONG commandAhci(struct AhciPort* port, enum AtaOperation operation, uint64_t lb
     ULONG status = readRegister(controller, port->registers, PORT_TFD);
     BOOL failed = timed_out || (*pending & PORT_ERRORS) || (status & 0x21);
 
+    BOOL check = optical && !timed_out && (*pending & PORT_ERRORS) == (1UL << 30) &&
+        (status & 0xa9) == 1;
     if (failed) {
         port->failed = TRUE;
 
@@ -851,9 +849,88 @@ LONG commandAhci(struct AhciPort* port, enum AtaOperation operation, uint64_t lb
 
     // A cleared slot does not excuse a short transfer. Never report unread
     // bytes from a reused DMA buffer as successful disk data.
-    if (!failed && ahciTransferred(&port->dma) != bytes) {
+    if (check) {
+        // CHECK CONDITION is recoverable. The stopped engine no longer owns
+        // its slot, so a subsequent REQUEST SENSE can use it again.
+        ULONG command = readRegister(controller, port->registers, PORT_CMD);
+        if (command == UINT32_MAX || !ahciOwnershipHeld(&controller->interrupts)) {
+            return TDERR_NotSpecified;
+        }
+        writeRegister(controller, port->registers, PORT_IS, ~0UL);
+        writeRegister(controller, port->registers, PORT_IE, PORT_INTERRUPTS);
+        writeRegister(controller, port->registers, PORT_CMD, command | CMD_FIS_ENABLE);
+        writeRegister(controller, port->registers, PORT_CMD, command | CMD_FIS_ENABLE | CMD_LIST_ENABLE);
+        port->running = TRUE;
+        port->failed = FALSE;
+        return HFERR_BadStatus;
+    }
+
+    if (!failed && !optical && ahciTransferred(&port->dma) != bytes) {
         return TDERR_NotSpecified;
     }
 
     return failed ? TDERR_NotSpecified : 0;
+}
+
+LONG commandAhci(struct AhciPort* port, enum AtaOperation operation, uint64_t lba, ULONG sectors)
+{
+    struct AhciController* controller = port->controller;
+    struct ExecBase* SysBase = controller->exec_base;
+    ULONG bytes = operation == ATA_IDENTIFY ? 512 :
+        (operation == ATA_FLUSH ? 0 : sectors * port->identity.sector_bytes);
+
+    if (port->media.packet || !port->running || port->failed || FindTask(NULL) != controller->task ||
+        (operation != ATA_IDENTIFY && operation != ATA_FLUSH &&
+            (!port->identity.sector_bytes || sectors > AHCI_BUFFER_BYTES / port->identity.sector_bytes)) ||
+        bytes > AHCI_BUFFER_BYTES) {
+        return TDERR_NotSpecified;
+    }
+
+    uint8_t fis[20];
+
+    if (!buildAtaFis(fis, operation, &port->identity, lba, sectors)) {
+        return TDERR_SeekError;
+    }
+
+    if (readRegister(controller, port->registers, PORT_CI) ||
+        readRegister(controller, port->registers, PORT_SACT)) {
+        return TDERR_DriveInUse;
+    }
+
+    if (!prepareAhciDma(&port->dma, fis, operation == ATA_WRITE, bytes)) {
+        return TDERR_NotSpecified;
+    }
+
+    return submit(port, bytes, operation == ATA_WRITE, operation == ATA_FLUSH, FALSE);
+}
+
+static LONG packet(void* context, const UBYTE* cdb, UBYTE* data, ULONG length, ULONG* actual)
+{
+    struct AhciPort* port = context;
+    struct AhciController* controller = port->controller;
+    struct ExecBase* SysBase = controller->exec_base;
+    *actual = 0;
+    ULONG bytes = (length + 1) & ~1UL;
+
+    if (!port->running || port->failed || length > CD_SECTOR || FindTask(NULL) != controller->task ||
+        readRegister(controller, port->registers, PORT_CI) || readRegister(controller, port->registers, PORT_SACT) ||
+        !prepareAhciPacket(&port->dma, cdb, bytes)) {
+        return TDERR_NotSpecified;
+    }
+
+    LONG error = submit(port, bytes, FALSE, FALSE, TRUE);
+    if (error) {
+        return error;
+    }
+
+    ULONG count = ahciTransferred(&port->dma);
+    if (count > bytes) {
+        return TDERR_NotSpecified;
+    }
+
+    *actual = count < length ? count : length;
+    if (*actual) {
+        CopyMem(port->dma.buffer, data, *actual);
+    }
+    return 0;
 }

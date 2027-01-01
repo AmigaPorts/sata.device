@@ -2,6 +2,7 @@
 #pragma once
 
 #include "ahci_irq.h"
+#include "optical.h"
 #include "os4/transfer.h"
 
 struct TimerIFace;
@@ -23,6 +24,7 @@ struct AhciPolledPort {
     struct TimeRequest* delay;
     struct AhciTransfer transfer;
     struct AtaIdentity identity;
+    struct OpticalDrive media;
     unsigned number;
     int running;
 };

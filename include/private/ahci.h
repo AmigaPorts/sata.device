@@ -7,6 +7,7 @@
 #include <libraries/openpci.h>
 #include "ahci_dma.h"
 #include "ahci_irq.h"
+#include "optical.h"
 
 struct AhciController;
 struct AhciPort {
@@ -18,6 +19,7 @@ struct AhciPort {
     ULONG number;
     BOOL running, failed;
     struct AtaIdentity identity;
+    struct OpticalDrive media;
 };
 
 struct AhciController {

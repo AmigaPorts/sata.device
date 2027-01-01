@@ -17,6 +17,7 @@ if(AMIGAOS4)
         src/ata.c
         src/ahci_dma.c
         src/ahci_irq.c
+        src/optical.c
         src/io.c
         src/scsi.c
         src/memory.c
@@ -61,6 +62,7 @@ add_executable(sata.device
     src/main.c
     src/init.c
     src/beginio.c
+    src/optical.c
     src/io.c
     src/scsi.c
     src/unit_task.c

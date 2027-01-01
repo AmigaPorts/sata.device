@@ -23,3 +23,5 @@ int endAhciReception(struct AhciTransfer* transfer);
 int beginAhciTransfer(struct AhciTransfer* transfer, const struct AtaIdentity* disk,
     enum AtaOperation operation, uint64_t lba, uint32_t sectors);
 int endAhciTransfer(struct AhciTransfer* transfer, int succeeded);
+
+int beginAhciPacket(struct AhciTransfer* transfer, const uint8_t* packet, uint32_t bytes);

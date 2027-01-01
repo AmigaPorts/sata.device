@@ -40,3 +40,49 @@ uint32_t ahciTransferred(const struct AhciDma* dma)
 
     return (uint32_t)count[0] | (uint32_t)count[1] << 8 | (uint32_t)count[2] << 16 | (uint32_t)count[3] << 24;
 }
+
+int prepareAhciPacket(struct AhciDma* dma, const uint8_t* cdb, uint32_t bytes)
+{
+    uint8_t fis[20] = {0x27, 0x80, 0xa1};
+
+    if (!cdb) {
+        return bytes == 512 && prepareAhciDma(dma, fis, 0, bytes);
+    }
+
+    if (bytes > 0xfffe || (bytes & 1)) {
+        return 0;
+    }
+
+    fis[2] = 0xa0; // PACKET
+    fis[3] = bytes ? 1 : 0;
+    fis[5] = bytes;
+    fis[6] = bytes >> 8;
+
+    if (!prepareAhciDma(dma, fis, 0, bytes)) {
+        return 0;
+    }
+
+    dma->command_list[0] |= 1U << 5;
+    for (unsigned i = 0; i < 12; ++i) {
+        dma->command_table[64 + i] = cdb[i];
+    }
+
+    return 1;
+}
+
+int identifyAhciOptical(const uint8_t data[512])
+{
+    // Removable CD/DVD, 12-byte packets, DMA supported.
+    if (!data || data[1] != 0x85 || (data[0] & 0x83) != 0x80 || !(data[99] & 1)) {
+        return 0;
+    }
+
+    if (data[510] == 0xa5) {
+        uint8_t sum = 0;
+        for (unsigned i = 0; i < 512; ++i) {
+            sum += data[i];
+        }
+        return sum == 0;
+    }
+    return 1;
+}

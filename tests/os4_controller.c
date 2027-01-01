@@ -731,5 +731,6 @@ int main(void)
     fault = NO_FAULT;
     CHECK(releaseAhciDisks(&inventory) && !allocated && !opened && !pinned);
     CHECK(releaseAhciDisks(&inventory));
+
     return 0;
 }

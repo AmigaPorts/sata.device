@@ -3,20 +3,7 @@
 #include <devices/newstyle.h>
 #include <devices/scsidisk.h>
 
-#ifdef __amigaos4__
-// OS4 uses unprefixed field names for the same query layout.
-#define nsdqr_DevQueryFormat DevQueryFormat
-#define nsdqr_SizeAvailable SizeAvailable
-#define nsdqr_DeviceType DeviceType
-#define nsdqr_DeviceSubType DeviceSubType
-#define nsdqr_SupportedCommands SupportedCommands
-#endif
-
-#ifndef TD_READ64
-#define TD_READ64 24
-#define TD_WRITE64 25
-#define TD_FORMAT64 27
-#endif
+#include "trackdisk_compat.h"
 
 static const UWORD supported[] = {CMD_READ, CMD_WRITE, CMD_UPDATE, CMD_CLEAR,
     TD_FORMAT, TD_CHANGENUM, TD_CHANGESTATE, TD_GETDRIVETYPE, TD_GETGEOMETRY,
@@ -87,6 +74,17 @@ LONG transferBlocks(DiskUnit* unit, APTR data, uint64_t offset, ULONG length, BO
 void performIO(struct IOStdReq* request)
 {
     DiskUnit* unit = (void*)request->io_Unit;
+
+#ifdef __amigaos4__
+    struct AhciPolledPort* port = unit->volume.port;
+#else
+    struct AhciPort* port = unit->port;
+#endif
+    if (port && port->media.packet) {
+        performOpticalIO(&port->media, request);
+        return;
+    }
+
     const struct AtaIdentity* identity = diskIdentity(unit);
     ULONG high = request->io_Actual;
 

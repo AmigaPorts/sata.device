@@ -5,6 +5,8 @@
 #include <interfaces/exec.h>
 #include <interfaces/timer.h>
 #include <stdlib.h>
+#include <string.h>
+#include <devices/scsidisk.h>
 
 #define CHECK(test) do { if (!(test)) { return __LINE__; } } while (0)
 
@@ -23,6 +25,12 @@ static uint32_t stuck;
 static int fail_delay, complete, short_read, error;
 static enum { ON_DELAY, ON_ISSUE, ON_CLOCK, ON_STATUS } completion;
 
+static void copyBytes(struct ExecIFace* self, CONST_APTR from, APTR to, ULONG bytes)
+{
+    (void)self;
+    memcpy(to, from, bytes);
+}
+
 static void finishCommand(void)
 {
     if (error) {
@@ -31,7 +39,12 @@ static void finishCommand(void)
 
     if (complete) {
         port[PORT_CI / 4] = 0;
-        memory[5] = short_read ? 1 : 2;
+        if (memory[AHCI_TABLE_OFFSET + 2] == 0xa0) {
+            memory[4] = short_read ? 4 : 8;
+            memory[5] = 0;
+        } else {
+            memory[5] = short_read ? 1 : 2;
+        }
     }
 }
 
@@ -270,5 +283,37 @@ int main(void)
     CHECK(preparePolledAhciPort(&disk, &exec, PORT_NUMBER, BAR_SIZE, NULL));
     CHECK(!startPolledAhciPort(&disk, &exec, &dma));
     CHECK(delays == 30000 && !depth && !disk.running);
+    // A CD on a separate port must never take the disk read/write path.
+    completion = ON_ISSUE;
+    complete = 1;
+    exec.CopyMem = copyBytes;
+    port[PORT_SIG / 4] = SIGNATURE_ATAPI;
+    CHECK(preparePolledAhciPort(&disk, &exec, PORT_NUMBER, BAR_SIZE, NULL));
+    CHECK(!startPolledAhciPort(&disk, &exec, &dma));
+    CHECK(!disk.running && !depth);
+    memory[AHCI_DATA_OFFSET] = 0xc0;
+    memory[AHCI_DATA_OFFSET + 1] = 0x85;
+    CHECK(preparePolledAhciPort(&disk, &exec, PORT_NUMBER, BAR_SIZE, NULL));
+    CHECK(startPolledAhciPort(&disk, &exec, &dma));
+    CHECK(disk.media.packet && (port[PORT_CMD / 4] & CMD_ATAPI));
+    CHECK(!commandPolledAhci(&disk, ATA_WRITE, 0, 1));
+    UBYTE inquiry[12] = {0x12, 0, 0, 0, 8};
+    UBYTE reply[8] = {0};
+    ULONG bytes;
+    memory[AHCI_DATA_OFFSET] = 5;
+    CHECK(!disk.media.packet(&disk, inquiry, reply, sizeof(reply), &bytes));
+    CHECK(bytes == sizeof(reply) && reply[0] == 5 && depth == 1);
+    CHECK(memory[AHCI_TABLE_OFFSET + 64] == 0x12);
+    short_read = 1;
+    CHECK(!disk.media.packet(&disk, inquiry, reply, sizeof(reply), &bytes));
+    CHECK(bytes == 4 && depth == 1);
+    error = 1;
+    port[PORT_TFD / 4] = 1;
+    CHECK(disk.media.packet(&disk, inquiry, reply, sizeof(reply), &bytes) == HFERR_BadStatus);
+    CHECK(!bytes && disk.running && depth == 1);
+    error = 0;
+    port[PORT_TFD / 4] = 0;
+    CHECK(!disk.media.packet(&disk, inquiry, reply, sizeof(reply), &bytes));
+    CHECK(closePolledAhciPort(&disk) && !depth);
     return 0;
 }

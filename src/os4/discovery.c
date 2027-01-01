@@ -97,7 +97,9 @@ static BOOL scanDisk(struct AhciInventory* inventory, struct AhciPolledControlle
 
     // As on 68k, keep the whole disk and previously accepted containers
     // on malformed input. A failed transfer can shut down the port itself.
-    if (!findAmigaPartitions(&table) && (scan.allocation_failed || !port->running)) {
+    if (port->media.packet) {
+        port->media.abort = &disk->abort;
+    } else if (!findAmigaPartitions(&table) && (scan.allocation_failed || !port->running)) {
         freeUnits(inventory->exec, disk);
         return !scan.allocation_failed && closePolledAhciUnit(controller, number);
     }

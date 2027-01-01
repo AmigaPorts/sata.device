@@ -2,6 +2,8 @@
 #include "os4/port.h"
 
 #include <exec/execbase.h>
+#include <devices/scsidisk.h>
+#include <devices/trackdisk.h>
 #include <interfaces/exec.h>
 #include <interfaces/timer.h>
 
@@ -150,7 +152,7 @@ int closePolledAhciPort(struct AhciPolledPort* port)
     return endAhciReception(transfer);
 }
 
-int commandPolledAhci(struct AhciPolledPort* port, enum AtaOperation operation, uint64_t lba, uint32_t sectors)
+static int ready(struct AhciPolledPort* port)
 {
     if (!port || !port->running || readPort(port, PORT_CI) || readPort(port, PORT_SACT) ||
         (readPort(port, PORT_TFD) & TASK_BUSY)) {
@@ -160,6 +162,15 @@ int commandPolledAhci(struct AhciPolledPort* port, enum AtaOperation operation, 
     uint32_t command = readPort(port, PORT_CMD);
     uint32_t enabled = CMD_LIST_ENABLE | CMD_FIS_ENABLE;
     if (command == UINT32_MAX || (command & enabled) != enabled) {
+        return 0;
+    }
+
+    return 1;
+}
+
+int commandPolledAhci(struct AhciPolledPort* port, enum AtaOperation operation, uint64_t lba, uint32_t sectors)
+{
+    if (!ready(port) || port->media.packet) {
         return 0;
     }
 
@@ -180,6 +191,53 @@ int commandPolledAhci(struct AhciPolledPort* port, enum AtaOperation operation, 
 
     clearStatus(port);
     return endAhciTransfer(transfer, 1);
+}
+
+static LONG packet(void* context, const UBYTE* cdb, UBYTE* data, ULONG length, ULONG* actual)
+{
+    struct AhciPolledPort* port = context;
+    struct AhciTransfer* transfer = &port->transfer;
+    *actual = 0;
+
+    // Packet replies such as INQUIRY may be shorter than the allocation.
+    // DMA always uses an even length and never targets the caller's buffer.
+    if (length > CD_SECTOR || !ready(port) || !beginAhciPacket(transfer, cdb, (length + 1) & ~1U)) {
+        return TDERR_NotSpecified;
+    }
+
+    clearStatus(port);
+    writePort(port, PORT_CI, 1);
+    int completed = waitPort(port, transfer->exec, PORT_CI, 1, 0, 30000, NULL);
+    uint32_t errors = readPort(port, PORT_IS) & PORT_ERRORS;
+    uint32_t status = readPort(port, PORT_TFD);
+    if (!completed || errors || (status & (TASK_BUSY | TASK_ERROR))) {
+        // CHECK CONDITION leaves the slot outstanding on some HBAs.
+        // Drain it before giving the packet layer a chance to request sense.
+        if (errors == (1U << 30) && (status & 0xa9) == 1 && stopPolledAhciEngines(port, transfer->exec)) {
+            endAhciTransfer(transfer, 0);
+            clearStatus(port);
+            uint32_t command = readPort(port, PORT_CMD);
+            writePort(port, PORT_CMD, command | CMD_FIS_ENABLE);
+            writePort(port, PORT_CMD, command | CMD_FIS_ENABLE | CMD_LIST_ENABLE);
+            return HFERR_BadStatus;
+        }
+
+        closePolledAhciPort(port);
+        return TDERR_NotSpecified;
+    }
+
+    clearStatus(port);
+    endAhciTransfer(transfer, 1);
+    ULONG count = ahciTransferred(transfer->dma);
+    if (count > transfer->bytes) {
+        return TDERR_NotSpecified;
+    }
+
+    *actual = count < length ? count : length;
+    if (*actual) {
+        transfer->exec->CopyMem(transfer->dma->buffer, data, *actual);
+    }
+    return 0;
 }
 
 int preparePolledAhciPort(struct AhciPolledPort* port, struct ExecIFace* exec,
@@ -251,13 +309,38 @@ int startPolledAhciPort(struct AhciPolledPort* port, struct ExecIFace* exec, str
 
     // Signature and task-file status can require the first received FIS.
     writePort(port, PORT_CMD, command | CMD_FIS_ENABLE);
-    if (!waitPort(port, exec, PORT_TFD, TASK_BUSY, 0, 30000, NULL) || readPort(port, PORT_SIG) != 0x00000101) {
+    if (!waitPort(port, exec, PORT_TFD, TASK_BUSY, 0, 30000, NULL)) {
         closePolledAhciPort(port);
         return 0;
     }
 
+    uint32_t signature = readPort(port, PORT_SIG);
+    if (signature != SIGNATURE_ATA && signature != SIGNATURE_ATAPI) {
+        closePolledAhciPort(port);
+        return 0;
+    }
+
+    port->media = (struct OpticalDrive){0};
+    command &= ~CMD_ATAPI;
+    if (signature == SIGNATURE_ATAPI) {
+        command |= CMD_ATAPI;
+    }
     writePort(port, PORT_CMD, command | CMD_FIS_ENABLE | CMD_LIST_ENABLE);
     port->running = 1;
+
+    if (signature == SIGNATURE_ATAPI) {
+        UBYTE identify[512];
+        ULONG actual;
+        if (packet(port, NULL, identify, sizeof(identify), &actual) || actual != sizeof(identify) ||
+            !identifyAhciOptical(identify)) {
+            closePolledAhciPort(port);
+            return 0;
+        }
+        port->media.packet = packet;
+        port->media.context = port;
+        return 1;
+    }
+
 
     if (!commandPolledAhci(port, ATA_IDENTIFY, 0, 0) || !identifyAta(dma->buffer, &port->identity) ||
         port->identity.sector_bytes > AHCI_BUFFER_BYTES) {
